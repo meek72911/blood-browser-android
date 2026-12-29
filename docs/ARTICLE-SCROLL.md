@@ -1,5 +1,7 @@
 # Scrolling plain articles
 
+This document describes the integer path. See [the 2.75× exception](FRACTIONAL-SCROLL.md) for separately verified physical row selection.
+
 A fresh network document can opt into row reuse for the life of its current renderer and entry. A conservative markup check accepts a small subset of lowercase tags with a paragraph. It excludes interactive content, styles and images. Private, cached, no-store and query-bearing pages are ineligible. This hint never authorizes a network request.
 
 The view must fit the native raster exactly at an integer scale. The frame budget allows three cached tiles and one incoming decode with a combined limit of six million pixels, excluding worker memory, shared mappings and GPU storage. A drag or fling may request a neighboring tile. At rest the app requests the exact final viewport and keeps one frame. A page change, renderer disconnect or timeout invalidates prefetched frames. Short gestures may do extra work. Slow paints can lag behind a drag.

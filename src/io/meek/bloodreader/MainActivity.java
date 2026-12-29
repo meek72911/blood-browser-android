@@ -14,7 +14,7 @@ public final class MainActivity extends Activity {
     private final int ink=0xff172223,paper=0xfff7f0e5,accent=0xffb23e2b;
     private final Handler ui=new Handler(Looper.getMainLooper());
     private BrowserState browser=new BrowserState();
-    private static final String SESSION="v1", REMEMBER="remember-web";
+    private static final String SESSION="v1", REMEMBER=SessionStore.REMEMBER;
     private BrowserState normal;
     private SessionStore store;
     private boolean remember,restoring;
@@ -51,6 +51,11 @@ public final class MainActivity extends Activity {
         if(closed||gen!=pending||pendingEpoch!=epoch)return;
         waiting=false;ui.removeCallbacks(watchdog);
         status.setText(reason);
+        if(pendingPair||paired()){
+            // A failed decode can follow a successful native PAINT. Never keep
+            // a speculative latest sequence. Reopen once at the exact position.
+            clearFrame();requestIfNeeded(true,scrollDirection);return;
+        }
         if(replacementFrame<0)return;
         // Replacements use exactly one bitmap. Its content may now disagree with
         // the retained DOM. Retire it before permitting any later interactions.
@@ -220,7 +225,7 @@ public final class MainActivity extends Activity {
             if(!closed&&!privateMode())status.setText(message);
         });
         store=new SessionStore(this);
-        if(getPreferences(MODE_PRIVATE).getBoolean(REMEMBER,false))restoreWeb();
+        if(getPreferences(MODE_PRIVATE).getBoolean(REMEMBER,false))restoreWeb(false);
         if(state==null)inspectExternal(getIntent());
         setIntent(new Intent(Intent.ACTION_MAIN));
     }
@@ -299,14 +304,17 @@ public final class MainActivity extends Activity {
             byte[] payload=browser.snapshot();
             if(queuedWrite!=null)queuedWrite.cancel(false);
             queuedWrite=SessionStore.IO.submit(()->{
-                try{store.write(payload);getPreferences(MODE_PRIVATE).edit().putBoolean(REMEMBER,true).apply();
+                try{store.write(payload);getPreferences(MODE_PRIVATE).edit().putBoolean(REMEMBER,true).remove(SessionStore.PAUSED).apply();
                     ui.post(()->{if(!closed&&remember&&"Saving encrypted tabs…".contentEquals(status.getText()))status.setText("Encrypted tabs saved.");});}
                 catch(Exception failure){ui.post(()->{if(!closed&&remember)status.setText("Could not save encrypted session.");});}
                 finally{java.util.Arrays.fill(payload,(byte)0);}
             });
         }catch(java.io.IOException invalid){status.setText("Could not encode session.");}
     }
-    private void restoreWeb(){
+    private void restoreWeb(boolean manual){
+        if(closed||restoring||privateMode()||remember)return;
+        final SharedPreferences prefs=getPreferences(MODE_PRIVATE);
+        final int profile=profileEpoch;
         restoring=true;
         final int request=liveRequest;
         final String typed=address.getText().toString();
@@ -314,16 +322,15 @@ public final class MainActivity extends Activity {
         final String local=browser.encode();
         SessionStore.IO.execute(()->{
             BrowserState result=null;
-            try{result=store.read();}catch(Exception unavailable){}
+            try{result=SessionStore.restore(prefs,manual,store::read);}catch(Exception unavailable){}
             final BrowserState recovered=result;
             ui.post(()->{
                 if(closed)return;
                 restoring=false;
                 ui.post(this::offerExternal);
-                if(recovered==null){status.setText("Encrypted tabs unavailable. Local pages retained.");return;}
-                if(request!=liveRequest||privateMode()||browser!=original||!local.equals(browser.encode())||!typed.contentEquals(address.getText())){
-                    status.setText("Use menu to restore saved tabs.");return;
-                }
+                if(profile!=profileEpoch||request!=liveRequest||privateMode()||browser!=original||
+                    !local.equals(browser.encode())||!typed.contentEquals(address.getText()))return;
+                if(recovered==null){status.setText("Encrypted restore paused. Use Encrypted web tabs to retry.");return;}
                 revokeCache(false);remember=true;browser=recovered;activate();
             });
         });
@@ -343,16 +350,16 @@ public final class MainActivity extends Activity {
         android.app.AlertDialog.Builder d=dialog().setTitle("Encrypted web tabs")
             .setNegativeButton("Cancel",null);
         if(remember||exists){
-            d.setMessage("Forget saved web addresses, history, group names and web bookmarks on this device? Open tabs stay in memory. Local pages are kept.")
+            d.setMessage((remember?"":"Restore replaces your open tabs. Saved pages wait for Reload.\n\n")+"Forget saved web addresses, history, group names and web bookmarks on this device? Open tabs stay in memory. Local pages are kept.")
              .setPositiveButton("Forget", (x,y)->{
                 cancelFetch();updateChrome();revokeCache(false);remember=false;browser.clearWebBookmarks();refreshSuggestions();
                 SessionStore.IO.execute(()->{
-                    try{store.forget();getPreferences(MODE_PRIVATE).edit().remove(REMEMBER).apply();
+                    try{store.forget();getPreferences(MODE_PRIVATE).edit().remove(REMEMBER).remove(SessionStore.PAUSED).apply();
                         ui.post(()->{if(!closed)status.setText("Saved web session removed.");});}
                     catch(Exception error){ui.post(()->{if(!closed)status.setText("Could not remove saved session.");});}
                 });
              });
-            if(!remember)d.setNeutralButton("Restore tabs",(x,y)->{cancelFetch();hideKeyboard();restoreWeb();});
+            if(!remember)d.setNeutralButton("Restore tabs",(x,y)->{if(!closed&&!privateMode()&&!restoring&&!remember){cancelFetch();hideKeyboard();restoreWeb(true);}});
         }else d.setMessage("Remember normal tabs, including full URLs, searches, group names and web bookmarks, encrypted on this device. No page bodies. Restored pages wait for Reload.")
             .setPositiveButton("Enable",(x,y)->{remember=true;persist();status.setText("Saving encrypted tabs…");});
         d.show();
@@ -376,7 +383,7 @@ public final class MainActivity extends Activity {
             status.setText("Check cache cleanup in the menu. Files may remain.");
     }
     @Override protected void onSaveInstanceState(Bundle b){persist();b.putString(SESSION,(privateMode()?normal:browser).encode());super.onSaveInstanceState(b);}
-    @Override protected void onPause(){dismissTabs();addressEpoch++;address.invalidateSource();endSite();dismissValidation();if(runningValidation!=null){cancelFetch();updateChrome();}buttonListener=null;resumed=false;closeCacheOptions();tapToken++;closeSearch();if(loadingImage){cancelFetch();updateChrome();}super.onPause();}
+    @Override protected void onPause(){dismissTabs();addressEpoch++;address.invalidateSource();endSite();dismissValidation();if(runningValidation!=null){cancelFetch();updateChrome();}buttonListener=null;resumed=false;settleFractional();closeCacheOptions();tapToken++;closeSearch();if(loadingImage){cancelFetch();updateChrome();}super.onPause();}
     @Override protected void onStop(){revokeCache(false);downloads.onStop();discardExternal();stopGestureMetrics();cancelRenderTick();if(liveCancel!=null){cancelFetch();updateChrome();status.setText("Request canceled while app backgrounded.");}persist();super.onStop();}
     private android.graphics.drawable.GradientDrawable surface(int color,int line,int radius){
         android.graphics.drawable.GradientDrawable bg=new android.graphics.drawable.GradientDrawable();
@@ -1324,7 +1331,7 @@ public final class MainActivity extends Activity {
             if(pageCache.needsCleanup()){rows.add("Files may remain · retry cache cleanup");actions.add(this::cacheOptions);}
             rows.add("Encrypted page cache"+(pageCache.enabled()?" · on":""));actions.add(this::cacheOptions);
             rows.add("Tracker filter");actions.add(this::trackingOptions);
-            rows.add("Encrypted web tabs"+(remember?" · on":""));actions.add(this::sessionOptions);
+            rows.add("Encrypted web tabs"+(remember?" · on":getPreferences(MODE_PRIVATE).getBoolean(SessionStore.PAUSED,false)?" · paused":""));actions.add(this::sessionOptions);
             if(!isLocal()&&!entry.noStore){rows.add("Share address");actions.add(()->{
                 String link=liveUrl;
                 dialog().setTitle("Share the full address?").setMessage("This includes any search terms and access tokens.\n\n"+link)
@@ -1438,10 +1445,45 @@ public final class MainActivity extends Activity {
     }
     private boolean isLocal(){return page<Pages.URLS.length;}
     private Messenger lastRenderer;
+    // Fractional reuse never enters the integer CSS coverage compositor.
+    private final ExactRows rows=new ExactRows();
+    private boolean pendingPair;
+    private void settleFractional(){
+        if(article==null||plan==null||plan.scaleQ!=11)return;
+        viewport.endMotion();cancelRenderTick();viewport.settleArticle();
+    }
+    private boolean articleBudget(){
+        if(plan.scaleQ==11)return plan.cssH>=32&&3L*plan.pxW*plan.pxH<=ViewportPlan.CACHE_PIXELS;
+        return plan.canPhaseCache()&&plan.frameCap()==3&&4L*plan.pxW*plan.pxH<=ViewportPlan.CACHE_PIXELS;
+    }
+    private boolean paired(){return cacheCount==2&&plan!=null&&plan.scaleQ==11&&!isLocal();}
+    private Frame upper(){return cache[0].start<cache[1].start?cache[0]:cache[1];}
+    private Frame lower(){return upper()==cache[0]?cache[1]:cache[0];}
+    private boolean represented(int y){
+        if(!paired()||!liveTiles())return false;
+        int a=upper().start,b=lower().start;
+        return y==a||y==b||rows.plan(11,plan.cssW,plan.cssH,plan.pxW,plan.pxH,
+            viewport.getWidth(),viewport.getHeight(),pageHeight,a,y,b);
+    }
+    private int fractionalStart(){
+        if(frame==null)return desired;
+        if(!movingArticle()){
+            if(frame.start==desired&&paired())singleFrame();
+            return frame.start==desired?TileCoverage.NONE:desired;
+        }
+        if(frame.start==desired||represented(desired))return TileCoverage.NONE;
+        if(cacheCount!=1||frame.start!=visibleY||frame.sequence<=0)return desired;
+        int delta=desired-frame.start;
+        if(delta%4!=0)return desired;
+        int extent=delta>0?plan.maxScroll(pageHeight)-frame.start:frame.start;
+        int stride=plan.alignDown(Math.min(extent,Math.min(3*plan.cssH/4,plan.cssH-8)));
+        // Change only the additional tile's origin. Never round a requested scroll.
+        if(Math.abs(delta)>=stride)return desired;
+        return frame.start+(delta>0?stride:-stride);
+    }
     private boolean articleEligible(){
         if(isLocal()||privateMode()||liveHtml==null||liveUrl==null||liveUrl.indexOf('?')>=0||
-            remote==null||replacementFrame>=0||plan==null||!plan.canPhaseCache()||plan.frameCap()!=3||
-            4L*plan.pxW*plan.pxH>ViewportPlan.CACHE_PIXELS||
+            remote==null||replacementFrame>=0||plan==null||!articleBudget()||
             viewport==null||!plan.fitsDisplay(viewport.getWidth(),viewport.getHeight()))return false;
         BrowserState.Entry entry=browser.active().current();
         return !entry.fromCache&&!entry.noStore&&entry.imageEligible&&entry.html==liveHtml&&liveUrl.equals(entry.url);
@@ -1459,12 +1501,22 @@ public final class MainActivity extends Activity {
         rebuildCoverage();updateVisible();
     }
     private boolean canStitch(){return isLocal()?plan!=null&&plan.canPhaseCache():liveTiles();}
-    private boolean phaseCache(){return canStitch()&&cacheCount>0;}
-    private void updateVisible(){visibleY=frame==null||plan==null?-1:phaseCache()?coverage.nearest(desired):frame.start;}
+    private boolean phaseCache(){return plan!=null&&plan.integerScale()&&canStitch()&&cacheCount>0;}
+    private void updateVisible(){
+        if(paired()){
+            if(represented(desired))visibleY=desired;
+            else if(!represented(visibleY))visibleY=-1;
+            return;
+        }
+        visibleY=frame==null||plan==null?-1:phaseCache()?coverage.nearest(desired):frame.start;
+    }
     private void cancelRenderTick(){if(renderPosted&&viewport!=null){viewport.removeCallbacks(renderTick);renderPosted=false;}}
     private void scheduleLatest(){if(renderPosted){coalesced++;return;}renderPosted=true;viewport.postOnAnimation(renderTick);}
     private void clearFrame(){
-        article=null;revisionComplete();lastImageGrant=0;pendingSubmit=null;
+        // Never reclassify an outstanding speculative reply as an exact frame
+        // when the same entry loses eligibility before the worker returns.
+        if(pendingPair&&waiting&&pendingEpoch==epoch)epoch++;
+        pendingPair=false;article=null;revisionComplete();lastImageGrant=0;pendingSubmit=null;
         endSite();dismissValidation();
         if(runningValidation!=null||loadingImage){cancelFetch();updateChrome();}
         buttonListener=null;
@@ -1481,19 +1533,31 @@ public final class MainActivity extends Activity {
     private void rebuildCoverage(){coverage.rebuild(cacheCount,cacheCount>0?cache[0].start:0,cacheCount>1?cache[1].start:0,cacheCount>2?cache[2].start:0,plan==null?0:plan.cssH,pageHeight,canStitch()?plan.phaseStep()*2:0);}
     private void insertFrame(Frame newFrame){
         newFrame.map.prepareToDraw();
-        boolean join=canStitch()&&(isLocal()||movingArticle()||newFrame.start!=desired);
+        boolean fractional=!isLocal()&&newFrame.plan.scaleQ==11;
+        boolean join=fractional?pendingPair:canStitch()&&(isLocal()||movingArticle()||newFrame.start!=desired);
+        if(fractional&&pendingPair){
+            pendingPair=false;
+            if(!liveTiles()||cacheCount!=1||frame==null||frame!=cache[0]||frame.start!=visibleY||
+               !newFrame.plan.same(frame.plan)||newFrame.pageHeight!=frame.pageHeight||newFrame.epoch!=frame.epoch||
+               newFrame.start!=pendingStart||newFrame.sequence<=frame.sequence||
+               !plan.phaseAligned(Math.abs(newFrame.start-frame.start))||
+               Math.abs(newFrame.start-frame.start)>plan.cssH-8||newFrame.start==frame.start){
+                newFrame.map.recycle();clearFrame();return;
+            }
+        }
         if(!isLocal()&&join&&frame!=null&&(newFrame.pageHeight!=frame.pageHeight||newFrame.epoch!=frame.epoch)){
             article=null;join=false;
         }
         if(!join)while(cacheCount>0)removeTile(cacheCount-1);
         for(int i=cacheCount-1;i>=0;i--)if(cache[i].start==newFrame.start)removeTile(i);
-        int cap=join?plan.frameCap():1;
+        int cap=join?(fractional?2:plan.frameCap()):1;
         while(cacheCount>=cap){int victim=0,far=-1;for(int i=0;i<cacheCount;i++){int dist=Math.abs(cache[i].start-desired);if(dist>far){far=dist;victim=i;}}removeTile(victim);}
         cache[cacheCount++]=newFrame;frame=newFrame;rebuildCoverage();
     }
     private int nextStart(int direction){
         if(!isLocal()&&article!=null){
             if(!liveTiles()){clearFrame();}
+            else if(plan.scaleQ==11)return fractionalStart();
             else return ArticleTiles.request(coverage,desired,direction,movingArticle());
         }
         return coverage.request(desired,direction,canStitch());
@@ -1520,6 +1584,7 @@ public final class MainActivity extends Activity {
         int start=recovering?plan.clampScroll(pageHeight,desired):payload==null?nextStart(direction):visibleY;
         if(start<0)return;
         if(waiting){if(pendingEpoch!=epoch||pendingStart!=start)coalesced++;return;}
+        pendingPair=article!=null&&plan.scaleQ==11&&payload==null&&!recovering&&start!=desired&&frame!=null;
         int req=++serial;pending=req;pendingEpoch=epoch;pendingPlan=plan;pendingStart=start;waiting=true;sentAt=SystemClock.elapsedRealtime();
         Bundle b=new Bundle();b.putInt(RenderService.GEN,req);b.putInt(RenderService.PAGE,page);b.putInt(RenderService.W,plan.cssW);b.putInt(RenderService.H,plan.cssH);b.putInt(RenderService.SCALE,plan.scaleQ);b.putInt(RenderService.Y,start);
         boolean open=lastRenderer!=remote||(frame==null&&!recovering);
@@ -1618,7 +1683,7 @@ public final class MainActivity extends Activity {
         @Override protected void onSizeChanged(int w,int h,int oldw,int oldh){
             ViewportPlan nextPlan=ViewportPlan.choose(w,h,getResources().getDisplayMetrics().density);
             if(nextPlan==null)return;
-            if(plan==null||!plan.same(nextPlan)){plan=nextPlan;epoch++;pageHeight=0;clearFrame();requestIfNeeded(true,0);}else{if(!canStitch())while(cacheCount>1)removeTile(0);rebuildCoverage();updateVisible();invalidate();requestIfNeeded(true,scrollDirection);}
+            if(plan==null||!plan.same(nextPlan)||(article!=null&&plan.scaleQ==11&&!plan.fitsDisplay(w,h))){plan=nextPlan;epoch++;pageHeight=0;clearFrame();requestIfNeeded(true,0);}else{if(!canStitch())while(cacheCount>1)removeTile(0);rebuildCoverage();updateVisible();invalidate();requestIfNeeded(true,scrollDirection);}
         }
         @Override protected void onDraw(Canvas c){
             super.onDraw(c);Frame f=frame;int y=visibleY;if(f==null||f.map.isRecycled()||f.epoch!=epoch||y<0)return;
@@ -1637,12 +1702,25 @@ public final class MainActivity extends Activity {
             }
             try{drawDocument(c,f,y);}finally{if(trace)Trace.endSection();}
         }
+        private void drawPair(Canvas c,int y,int width,int height){
+            if(!represented(y))return;
+            Frame a=upper(),b=lower();
+            if(y==a.start||y==b.start){
+                source.set(0,0,width,height);target.set(source);
+                c.drawBitmap(y==a.start?a.map:b.map,source,target,paint);return;
+            }
+            source.set(0,rows.skip,width,rows.skip+rows.cut);
+            target.set(0,0,width,rows.cut);c.drawBitmap(a.map,source,target,paint);
+            source.set(0,0,width,height-rows.cut);
+            target.set(0,rows.cut,width,height);c.drawBitmap(b.map,source,target,paint);
+        }
         private void drawDocument(Canvas c,Frame f,int y){
             int h=f.plan.cssH,end=y+h,row=y,q=f.plan.scaleQ;
             int width=f.plan.displayWidth(getWidth()),height=f.plan.displayHeight(getHeight());
             paint.setFilterBitmap(preview!=1f||!f.plan.fitsDisplay(width,height));
             if(preview!=1f){c.save();c.scale(preview,preview,anchorX,anchorY);}
-            if(!phaseCache()){source.set(0,0,f.map.getWidth(),f.map.getHeight());target.set(0,0,width,height);c.drawBitmap(f.map,source,target,paint);}
+            if(paired())drawPair(c,y,width,height);
+            else if(!phaseCache()){source.set(0,0,f.map.getWidth(),f.map.getHeight());target.set(0,0,width,height);c.drawBitmap(f.map,source,target,paint);}
             else while(row<end){
                 Frame tile=null;
                 for(int i=0;i<cacheCount;i++){Frame cand=cache[i];if(cand.start<=row&&cand.start+h>row&&(tile==null||cand.start<tile.start))tile=cand;}

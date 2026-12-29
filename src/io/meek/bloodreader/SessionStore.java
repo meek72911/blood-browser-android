@@ -1,5 +1,7 @@
 package io.meek.bloodreader;
 import android.content.Context;
+import android.content.SharedPreferences;
+import java.util.concurrent.Callable;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.AtomicFile;
@@ -39,10 +41,33 @@ final class SessionStore {
         try{out.write(iv);out.write(data);file.finishWrite(out);}
         catch(Exception error){file.failWrite(out);throw error;}
     }
+    // Access only on IO. Mark the attempt durably before touching the Keystore or
+    // the selected AtomicFile record, even when Android recovers a legacy backup.
+    static final String PAUSED="encrypted-restore-paused";
+    static final String REMEMBER="remember-web";
+    static BrowserState restore(SharedPreferences prefs, boolean manual, Callable<BrowserState> read) throws Exception {
+        if(!prefs.getBoolean(REMEMBER,false)||(!manual&&prefs.getBoolean(PAUSED,false)))return null;
+        if(!prefs.edit().putBoolean(PAUSED,true).commit())throw new IOException("Cannot guard restore");
+        // A decoded session can be stale before UI handoff. Only the existing
+        // successful save after activation (or Forget) resumes automatic reads.
+        return read.call();
+    }
+    private static final int MAX_RECORD=BrowserState.MAX_SNAPSHOT+28;
+    static byte[] bounded(InputStream input)throws IOException{
+        byte[] buffer=new byte[MAX_RECORD+1];
+        int used=0;
+        while(used<buffer.length){
+            int count=input.read(buffer,used,buffer.length-used);
+            if(count<0)break;
+            if(count==0)throw new IOException("Stalled record");
+            used+=count;
+        }
+        if(used<28||used>MAX_RECORD)throw new IOException("Invalid record size");
+        return java.util.Arrays.copyOf(buffer,used);
+    }
     BrowserState read() throws Exception {
-        if(file.getBaseFile().length()>BrowserState.MAX_SNAPSHOT+28)throw new IOException("Size");
-        byte[] data=file.readFully();
-        if(data.length<28)throw new IOException("Missing record");
+        byte[] data;
+        try(FileInputStream in=file.openRead()){data=bounded(in);}
         Cipher aes=Cipher.getInstance("AES/GCM/NoPadding");
         aes.init(Cipher.DECRYPT_MODE,key(false),new GCMParameterSpec(128,data,0,12));
         return BrowserState.restore(aes.doFinal(data,12,data.length-12));

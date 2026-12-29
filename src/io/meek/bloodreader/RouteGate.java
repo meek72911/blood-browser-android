@@ -66,6 +66,30 @@ final class RouteGate {
   URI target=SecureHttps.resolveUserLink(absolute(base),href);
   return approveUrl(target.toASCIIString());
  }
+ /** Omnibox only. Preserve ASCII and existing escapes exactly. The canonical gate
+  * below still rejects controls, fragments, malformed escapes and oversized results. */
+ private static String typedSuffix(String suffix)throws IOException{
+  boolean nonAscii=false;
+  for(int i=0;i<suffix.length();){
+   int cp=suffix.codePointAt(i);i+=Character.charCount(cp);
+   if(cp<128)continue;
+   nonAscii=true;
+   int kind=Character.getType(cp);
+   if(kind==Character.SURROGATE||kind==Character.FORMAT||Character.isISOControl(cp)||
+      Character.isSpaceChar(cp)||Character.isWhitespace(cp)||cp==0xfffd||
+      (cp>=0xfdd0&&cp<=0xfdef)||(cp&0xffff)>=0xfffe)throw bad("Invalid URL character");
+  }
+  if(!nonAscii)return suffix;
+  StringBuilder out=new StringBuilder(suffix.length());
+  String hex="0123456789ABCDEF";
+  for(byte b:suffix.getBytes(StandardCharsets.UTF_8)){
+   int c=b&255;
+   if(c<128)out.append((char)c);
+   else out.append('%').append(hex.charAt(c>>>4)).append(hex.charAt(c&15));
+   if(out.length()>MAX_URL)throw bad("URL size");
+  }
+  return out.toString();
+ }
  /** An unambiguous DNS name may omit the scheme. Never send a rejected URL to search. */
  static Approved fromUserGo(String raw)throws IOException{
   if(raw==null||raw.length()>MAX_URL||raw.trim().isEmpty())throw bad("Enter HTTPS URL or search words");
@@ -77,15 +101,31 @@ final class RouteGate {
   while(end<t.length()&&"/?#".indexOf(t.charAt(end))<0)end++;
   String authority=t.substring(start,end);
   if(secure||authority.indexOf('.')>=0&&authority.indexOf(' ')==-1){
-   clean(t);
+   // Check before case folding. Unicode lookalikes must never become an ASCII origin.
+   for(int i=0;i<end;i++)if(t.charAt(i)>127)throw bad("ASCII HTTPS origin required");
+   if(secure&&authority.endsWith(":443"))authority=authority.substring(0,authority.length()-4);
    String h=host(authority.toLowerCase(Locale.ROOT));
-   String path=t.substring(end);
+   String path=typedSuffix(t.substring(end));
    return approveUrl("https://"+h+(path.startsWith("/")?path:"/"+path));
   }
+  // This is the automatic-search boundary only. Explicit search: was handled above.
+  // Keep sentence-ending dots and question marks, but not query assignments,
+  // invisible formatting or internal dots even next to malformed domain labels.
+  int query=t.indexOf('?');
+  if(query>=0&&t.indexOf('=',query+1)>=0)throw bad("Ambiguous query; use explicit search: prefix");
   boolean whitespace=false,uriPunctuation=false;
-  for(int i=0;i<t.length();i++){char c=t.charAt(i);if(Character.isWhitespace(c))whitespace=true;if(c=='.'||c=='?'||c=='#'||c=='@'||c=='/'||c==':'||c=='%'||c=='\\')uriPunctuation=true;}
-  if(t.startsWith("/")||t.startsWith("\\")||t.contains("://")||t.matches("[A-Za-z][A-Za-z0-9+.-]*:.*")||!whitespace&&uriPunctuation)throw bad("Enter full canonical https:// URL");
-  for(String token:t.split("\\s+"))if(token.contains("@")||token.contains("%")||token.startsWith("/")||token.matches(".*[A-Za-z0-9]\\.[A-Za-z0-9].*")||token.matches("[A-Za-z][A-Za-z0-9+.-]*:.*"))throw bad("Ambiguous query; use explicit search: prefix");
+  for(int i=0;i<t.length();){
+   int cp=t.codePointAt(i);i+=Character.charCount(cp);
+   if(Character.isWhitespace(cp)||Character.isSpaceChar(cp))whitespace=true;
+   if(Character.getType(cp)==Character.FORMAT||cp=='/'||cp==':'||cp=='@'||cp=='%'||cp=='\\'||
+      cp==0x3002||cp==0xff0e||cp==0xff61)throw bad("Ambiguous query; use explicit search: prefix");
+   if(cp=='.'||cp=='?'||cp=='#'){
+    uriPunctuation=true;
+    if(i<t.length()&&!Character.isWhitespace(t.codePointAt(i))&&!Character.isSpaceChar(t.codePointAt(i)))
+     throw bad("Ambiguous query; use explicit search: prefix");
+   }
+  }
+  if(!whitespace&&uriPunctuation)throw bad("Enter full canonical https:// URL");
   return approveSearch(raw);
  }
  static boolean knownExample(String raw){return EXAMPLE.equals(raw)||"https://example.com".equals(raw);}

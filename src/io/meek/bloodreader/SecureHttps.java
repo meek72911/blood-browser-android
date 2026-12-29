@@ -807,6 +807,12 @@ public final class SecureHttps {
                 String value=line.substring(colon+1).trim();
                 if(capture!=null)capture.checkHeader(name,value);
                 if(download){
+                    // A hop-by-hop ETag cannot authorize a later range request. Refuse
+                    // connection nominations and ambiguous framing/privacy aliases on every leg.
+                    if(name.equals("connection")&&(!"close".equalsIgnoreCase(value)||fields.put(name,value)!=null))
+                        throw bad("unsupported download connection");
+                    if(name.indexOf('_')>=0||name.equals("proxy-connection")||name.equals("keep-alive")||
+                       name.equals("upgrade")||name.equals("te"))throw bad("unsupported download metadata");
                     if(name.equals("etag")||name.equals("content-range")){
                         if(fields.put(name,value)!=null)throw bad("duplicate download validator");
                     }
