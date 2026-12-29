@@ -5,7 +5,7 @@ import java.io.*;
 final class BrowserState {
  static final int MAX_TABS=6,MAX_HISTORY=32,MAX_SCROLL=16384,LOCAL_COUNT=3,LIVE=3,MAX_HTML=65536,MAX_NET_PAGES=3,MAX_ENCODING=4096;
  static final class Entry{
-  final int route;int scroll;String url;byte[] html;boolean noStore,imageEligible,fromCache;
+  final int route;int scroll;String url;byte[] html;boolean noStore,imageEligible,fromCache;SecureHttps.CacheSession cacheSession;Object cacheRecord;
   Entry(int route,int scroll){this.route=route;this.scroll=scroll;}
  }
  static final class Tab{
@@ -61,7 +61,7 @@ final class BrowserState {
   try{RouteGate.absolute(url);}catch(java.io.IOException e){return false;}
   Tab t=active();if(t.current().noStore&&!url.equals(t.current().url))t.discardTransient();Entry e=t.current();
   if(e.route!=LIVE||!url.equals(e.url)){while(t.history.size()>t.at+1)t.history.remove(t.history.size()-1);e=new Entry(LIVE,0);e.url=url;t.history.add(e);if(t.history.size()>MAX_HISTORY)t.history.remove(0);t.at=t.history.size()-1;}
-  e.html=bytes;e.imageEligible=false;e.fromCache=false;e.noStore=noStore;int count=0;for(Entry x:t.history)if(x.html!=null)count++;
+  e.html=bytes;e.imageEligible=false;e.fromCache=false;e.cacheSession=null;e.cacheRecord=null;e.noStore=noStore;int count=0;for(Entry x:t.history)if(x.html!=null)count++;
   for(Entry x:t.history){if(count<=MAX_NET_PAGES)break;if(x!=e&&x.html!=null){x.html=null;count--;}}
   visitEntry(e);return true;
  }

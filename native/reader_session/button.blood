@@ -1,0 +1,125 @@
+namespace reader_session
+
+// Read-only identification of an uncomplicated HTML button, never an action.
+priv fn button_id_ok(id:str) -> bool {
+    if id.len()==0 || id.len()>64 {return false}
+    for i in 0..id.len() {
+        let c=id.byte(i)
+        if (c>='A' && c<='Z') || (c>='a' && c<='z') || c=='_' {continue}
+        if i==0 || (c!='-' && !(c>='0' && c<='9')) {return false}
+    }
+    true
+}
+
+priv fn button_owner(p:Page,at:base.NodeId) -> bool {
+    let d:view dom.Document=p.doc
+    let button:view dom.Node=d.at(at)
+    if !(button.ns is .Html) || !std.text.eq_ignore_ascii_case(form_attr(d,at,"type"),"button") ||
+        !button_id_ok(form_attr(d,at,"id")) || d.has_duplicate_id(button.id) ||
+        d.by_id(d.root,button.id)!=at || button.kids!=1 || button.first.is_none() ||
+        !(d.at(button.first).kind is .Text) || !shown_control(p,at) {return false}
+    for attr in button.attrs {
+        if !(attr.ns is .None) || (attr.name!=base.atom.ID && attr.name!=base.atom.TYPE &&
+            attr.name!=base.atom.STYLE && attr.name!=base.atom.CLASS) {return false}
+    }
+    let ancestor=button.parent
+    while ancestor.is_some() && ancestor!=d.root {
+        let node:view dom.Node=d.at(ancestor)
+        if !(node.ns is .Html) || (node.name!=base.atom.DIV && node.name!=base.atom.MAIN &&
+           node.name!=base.atom.SECTION && node.name!=base.atom.BODY && node.name!=base.atom.HTML) {return false}
+        if ancestor.ix>=p.tree.of_node.len() || p.tree.of_node[ancestor.ix]>=p.tree.boxes.len() {return false}
+        let st:view css.ComputedStyle=p.styles.pool[p.styles.of_node[ancestor.ix]]
+        if !eligible(st,p.styles.texts[st.text]) {return false}
+        ancestor=node.parent
+    }
+    ancestor==d.root
+}
+
+// Exclude unsupported painting contexts. Require a single principal box and
+// reject intersections with unrelated boxes or line fragments anywhere on it.
+priv fn button_at(p:Page,x:f32,y:f32,scroll:f32,mut out:[u8]) -> i32 {
+    let t:view layout.Tree=p.tree
+    if p.button_blocked || t.cut || !t.pins.is_empty() || p.styles.motion!=0 ||
+        t.boxes.len()>512 || t.lines.len()>2048 || t.frags.len()>4096 {return 0}
+    let hit=layout.NONE
+    for i in 0..t.boxes.len() {
+        let b:view layout.LBox=t.boxes[i]
+        if b.kind is .Viewport {continue}
+        if b.style>=p.styles.pool.len() || !(b.pseudo is .None) || b.scroll_x!=0.0 || b.scroll_y!=0.0 {return 0}
+        let st:view css.ComputedStyle=p.styles.pool[b.style]
+        // Outlines can cover the point from an unrelated box outside its geometry.
+        if !(st.outline.style is .None | .Hidden) && st.outline.width>0.0 {return 0}
+        if !st.transform.is_empty() || st.perspective || st.column_count>0 || !(st.column_width is .Auto) ||
+            !st.filters.is_empty() || !st.backdrop_filters.is_empty() || !st.box_shadows.is_empty() ||
+            !(st.position is .Static) || !p.styles.texts[st.text].shadows.is_empty() {return 0}
+        if b.node.is_none() || !p.doc.is_element(b.node,base.atom.BUTTON) {continue}
+        let r=t.page_rect(i.to_u32())
+        if !r.contains(x,y) {continue}
+        if hit!=layout.NONE || !(b.kind is .Block) || b.node.ix>=t.of_node.len() ||
+           t.of_node[b.node.ix]!=i.to_u32() || !button_owner(p,b.node) {return 0}
+        if !eligible(st,p.styles.texts[st.text]) || r.x<0.0 || r.y<scroll || r.right()>t.viewport.w ||
+           r.bottom()>scroll+t.viewport.h || r.w<8.0 || r.h<8.0 {return 0}
+        // Only accept a solid background so label visibility can be checked.
+        if st.background.a!=255 {return 0}
+        for layer in st.bg_layers {if !(layer.image is .None) {return 0}}
+        for j in 0..4 {
+            if p.styles.resolve(st.radius[j].x,r.w)!=0.0 || p.styles.resolve(st.radius[j].y,r.h)!=0.0 {return 0}
+        }
+        hit=i.to_u32()
+    }
+    if hit==layout.NONE {return 0}
+    let owner=t.boxes[hit].node
+    let child=p.doc.at(owner).first
+    let bounds=t.page_rect(hit)
+    let path:Vec<bool>=Vec.filled(t.boxes.len(),false)
+    let parent=hit
+    while parent!=layout.NONE {
+        path[parent]=true
+        parent=t.boxes[parent].parent
+    }
+    let label=false
+    for i in 0..t.boxes.len() {
+        let b:view layout.LBox=t.boxes[i]
+        let r=t.page_rect(i.to_u32())
+        if !path[i] && b.node!=child && !r.intersect(bounds).is_empty() {return 0}
+        for l in b.lines_from..b.lines_to {
+            let line=t.lines[l]
+            for f in line.from..line.to {
+                let fr=t.frags[f]
+                let area=base.Rect {x:r.x+fr.x,y:r.y+fr.y,w:fr.w,h:fr.h}
+                if area.intersect(bounds).is_empty() {continue}
+                if fr.box==hit {continue}
+                let fb:view layout.LBox=t.boxes[fr.box]
+                if fb.node!=child || !(fb.kind is .Text) || fr.run==layout.NONE ||
+                    fr.text_from>=fr.text_to || fr.text_to>t.text.len() {return 0}
+                let st:view css.ComputedStyle=p.styles.pool[fb.style]
+                let ts:view css.TextStyle=p.styles.texts[st.text]
+                let ink=ts.fill ?? ts.color
+                let bg=p.styles.pool[t.boxes[hit].style].background
+                if !eligible(st,ts) || ink.a!=255 || ink==bg {return 0}
+                let run:view fonts.Run=t.runs[fr.run]
+                if run.glyphs.is_empty() || run.size<8.0 || fr.text_to-fr.text_from>512 {return 0}
+                if area.x<bounds.x || area.y<bounds.y || area.right()>bounds.right() ||
+                    area.bottom()>bounds.bottom() {return 0}
+                for glyph in run.glyphs {if glyph.id==0 {return 0}}
+                // UTF-8 continuation bytes are not evidence of visible label text.
+                let text=update_string(t.text.view_of()[fr.text_from..fr.text_to])
+                for ch in text.chars() {if std.text.is_alphanumeric(ch) {label=true;break}}
+            }
+        }
+    }
+    if !label {return 0}
+    let id=form_attr(p.doc,owner,"id")
+    for j in 0..id.len() {out[j]=id.byte(j)}
+    id.len().to_i32()
+}
+
+pub fn Session.button(s:Session,generation:u64,x:u32,y:u32,scroll:u32,frame:u64,mut out:[u8]) -> i32 {
+    if generation==0 || generation!=s.active {return -2}
+    if frame==0 || out.len()<64 || x>=s.width || y>=s.height || scroll>s.page_h-s.height {return -1}
+    if s.page is .Some(p) {
+        if p.frame_seq!=frame || p.frame_y!=scroll {return 0}
+        return button_at(p,x.to_f32()+0.5,(scroll+y).to_f32()+0.5,scroll.to_f32(),mut out)
+    }
+    -2
+}

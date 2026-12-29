@@ -102,6 +102,7 @@ priv fn change_panel(mut p:Page,w:f32,h:f32,key:str,token:str,value:str) -> i32 
     p.tree=move tree
     p.styles=move styles
     p.db=move db
+    p.frame_seq=0
     p.cache=paint.Cache.new()
     0
 }

@@ -8,7 +8,8 @@ import java.util.concurrent.*;
 
 /** One isolated process, one Blood session, one accepted viewport at a time. */
 public final class RenderService extends Service {
-    static final int RENDER=1, FRAME=2, DISCARD=3, HIT=4, HIT_RESULT=5, SEARCH_FORM=6, IMAGE_REF=7, IMAGE_SET=8, TEXT_UPDATE=9;
+    static final int RENDER=1, FRAME=2, DISCARD=3, HIT=4, HIT_RESULT=5, SEARCH_FORM=6, IMAGE_REF=7, IMAGE_SET=8, TEXT_UPDATE=9, BUTTON=10;
+    static final String PAINT_SEQ="paint-seq",BUTTON_ID="button-id";
     static final String ID_LENGTH="id-length",CLASS_LENGTH="class-length";
     static final String ACTION_BYTES="action-length",NAME_BYTES="name-length";
     static final String TAP_X="tap-x",TAP_Y="tap-y",HREF="href",ANCHOR_Y="anchor-y";
@@ -23,7 +24,8 @@ public final class RenderService extends Service {
     private static final class Request {
         final Messenger to;
         final int gen,doc,page,w,h,q,y,pw,ph;
-        final boolean open,hit,form,image,imageSet,textUpdate;
+        final boolean open,hit,form,image,imageSet,textUpdate,button;
+        long paintSeq;
         final int idLen,classLen;
         int actionBytes=-1,nameBytes=-1;
         final int tapX,tapY;
@@ -32,10 +34,11 @@ public final class RenderService extends Service {
         ScheduledFuture<?> deadline;
         Request(Messenger target,Bundle b) {this(target,b,RENDER);}
         Request(Messenger target,Bundle b,int command) {
+            button=command==BUTTON;paintSeq=b.getLong(PAINT_SEQ,0);
             textUpdate=command==TEXT_UPDATE;
             idLen=b.getInt(ID_LENGTH,-1);classLen=b.getInt(CLASS_LENGTH,-1);
             image=command==IMAGE_REF;imageSet=command==IMAGE_SET;
-            form=command==SEARCH_FORM;hit=image||form||command==HIT;tapX=b.getInt(TAP_X,-1);tapY=b.getInt(TAP_Y,-1);
+            form=command==SEARCH_FORM;hit=image||form||button||command==HIT;tapX=b.getInt(TAP_X,-1);tapY=b.getInt(TAP_Y,-1);
             to=target;gen=b.getInt(GEN);doc=b.getInt(DOC);page=b.getInt(PAGE,-1);
             w=b.getInt(W);h=b.getInt(H);q=b.getInt(SCALE);y=b.getInt(Y);
             pw=ViewportPlan.raster(w,q);ph=ViewportPlan.raster(h,q);
@@ -44,6 +47,7 @@ public final class RenderService extends Service {
         boolean valid(){
             if(doc<=0||gen<=0||page<0||page>Pages.URLS.length||w<1||w>1080||h<1||h>1920||
                     q<4||q>16||y<0||y>16384||(long)pw*ph>ViewportPlan.MAX_PIXELS)return false;
+            if(button?paintSeq<=0:paintSeq!=0)return false;
             if(textUpdate)return !open&&page==Pages.URLS.length&&tapX==-1&&tapY==-1&&html!=null&&
                 idLen>=1&&idLen<=64&&classLen>=0&&classLen<=64&&html.length>=idLen+classLen&&
                 html.length<=idLen+classLen+2048;
@@ -60,7 +64,8 @@ public final class RenderService extends Service {
         }
         void hitReply(byte[] href){
             Bundle b=new Bundle();b.putInt(GEN,gen);
-            if(href!=null)b.putByteArray(HREF,href);
+            if(href!=null)b.putByteArray(button?BUTTON_ID:HREF,href);
+            if(button)b.putLong(PAINT_SEQ,paintSeq);
             if(anchorY>=0)b.putInt(ANCHOR_Y,anchorY);
             if(form){b.putInt(ACTION_BYTES,actionBytes);b.putInt(NAME_BYTES,nameBytes);}
             Message m=Message.obtain(null,HIT_RESULT);m.setData(b);
@@ -72,7 +77,7 @@ public final class RenderService extends Service {
             b.putInt(GEN,gen);
             if(error!=null)b.putString(ERR,error);
             if(mem!=null){
-                b.putInt(PXW,pw);b.putInt(PXH,ph);b.putLong(WORK_MS,elapsed);
+                b.putLong(PAINT_SEQ,paintSeq);b.putInt(PXW,pw);b.putInt(PXH,ph);b.putLong(WORK_MS,elapsed);
                 b.putInt(HEIGHT,meta[0]);b.putInt(Y,meta[1]);b.putParcelable(MEM,mem);
             }
             Message m=Message.obtain(null,FRAME);m.setData(b);
@@ -87,7 +92,7 @@ public final class RenderService extends Service {
                 if(!requests.contains(RESET)&&!requests.offer(RESET))terminate();
                 return;
             }
-            if((m.what!=RENDER&&m.what!=HIT&&m.what!=SEARCH_FORM&&m.what!=IMAGE_REF&&m.what!=IMAGE_SET&&m.what!=TEXT_UPDATE)||m.replyTo==null||stopping)return;
+            if((m.what!=RENDER&&m.what!=HIT&&m.what!=SEARCH_FORM&&m.what!=IMAGE_REF&&m.what!=IMAGE_SET&&m.what!=TEXT_UPDATE&&m.what!=BUTTON)||m.replyTo==null||stopping)return;
             Request r=new Request(m.replyTo,m.getData(),m.what);
             if(!r.valid()){r.reply("Invalid viewport",null,null,0);return;}
             if(busy){r.reply("Renderer busy",null,null,0);return;}
@@ -117,13 +122,14 @@ public final class RenderService extends Service {
                 begin=SystemClock.elapsedRealtime();
                 opening=current.open;
                 if(current.hit){
-                    if(!current.matches(active)||current.y!=active.paintedY){
+                    if(!current.matches(active)||current.y!=active.paintedY||(current.button&&current.paintSeq!=active.paintSeq)){
                         finishHit(null);
                         continue;
                     }
                     active.lastAccepted=current.gen;
-                    fields[0]=1;fields[1]=current.image?9:current.form?8:6;fields[2]=generation;fields[3]=++sequence;
+                    fields[0]=1;fields[1]=current.button?12:current.image?9:current.form?8:6;fields[2]=generation;fields[3]=++sequence;
                     if(current.image||current.form)return EMPTY;
+                    if(current.button)fields[6]=current.paintSeq;
                     fields[4]=current.tapX;fields[5]=current.tapY;fields[7]=current.y;
                     return EMPTY;
                 }
@@ -172,7 +178,7 @@ public final class RenderService extends Service {
         }
         @Override ByteBuffer reserve(int bytes)throws Exception {
             if(current.hit){
-                if(bytes<=0||bytes>2048||hrefBuffer!=null)throw new IllegalStateException("Unsafe link size");
+                if(bytes<=0||bytes>(current.button?64:2048)||hrefBuffer!=null)throw new IllegalStateException("Unsafe link size");
                 return hrefBuffer=ByteBuffer.allocateDirect(bytes);
             }
             if(installing||opening||mem!=null||bytes!=current.pw*current.ph*4)throw new IllegalStateException("Bad frame");
@@ -208,6 +214,11 @@ public final class RenderService extends Service {
                 }
                 byte[] raw=new byte[rc];
                 hrefBuffer.get(raw);
+                if(current.button){
+                    String id=new String(raw,java.nio.charset.StandardCharsets.US_ASCII);
+                    finishHit(id.matches("[A-Za-z_][A-Za-z0-9_-]{0,63}")?raw:null);
+                    return;
+                }
                 if(!current.image&&raw[0]=='#'){
                     try{fragment=InPage.target(raw);}
                     catch(java.io.IOException invalid){finishHit(null);return;}
@@ -243,7 +254,7 @@ public final class RenderService extends Service {
                         meta[1]!=Math.min(r.y,meta[0]-r.h)||meta[2]!=r.pw||meta[3]!=r.ph||
                         !mem.setProtect(android.system.OsConstants.PROT_READ))
                     throw new IllegalStateException("Unsafe frame");
-                r.paintedY=meta[1];r.lastAccepted=r.gen;active=r;
+                r.paintSeq=seq;r.paintedY=meta[1];r.lastAccepted=r.gen;active=r;
             }
             current=null;
             r.deadline.cancel(false);busy=false;

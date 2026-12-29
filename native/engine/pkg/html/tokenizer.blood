@@ -377,6 +377,7 @@ priv fn first_time(mut p: Parser, a: base.Atom) -> bool {
     while a.ix >= p.seen.len() { p.seen.push(0) }
     if p.seen[a.ix] == p.tag_serial {
         // Flag ambiguity for optional resource discovery. Keep the first attribute as usual.
+        p.duplicate_button_attr=true
         if a==base.atom.ID || a==base.atom.CLASS { p.duplicate_update_attr=true }
         if a==base.atom.SRC || a==base.atom.WIDTH || a==base.atom.HEIGHT { p.duplicate_image_attr=true }
         return false

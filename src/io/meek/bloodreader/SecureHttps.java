@@ -445,7 +445,7 @@ public final class SecureHttps {
         });
     }
 
-    /** One stale policy, one request, one validation. Never a redirect or response body. */
+    /** One stale policy and one request. Only explicit document mode may take a 200 body. */
     static final class Conditional {
         private final CacheSession session;
         private final URI target;
@@ -453,16 +453,18 @@ public final class SecureHttps {
         private final BooleanSupplier current;
         private boolean requested,read;
         private ResponsePolicy validated;
+        private Page replacement;
+        private final ResponsePolicy stale;
         Conditional(CacheSession session,URI target,ResponsePolicy stale,BooleanSupplier current)throws IOException{
             this.session=session;this.target=target;this.current=current;
             probe=CacheProbe.start(session,target,0);
             if(probe==null||stale==null||current==null)throw bad("conditional unavailable");
-            probe.previous=stale;
+            this.stale=stale;
             requireStale();
         }
         private String requireStale()throws IOException{
             if(!current.getAsBoolean())throw bad("conditional expired");
-            String tag=probe.previous.revalidationTag(session,target,session.elapsed.getAsLong());
+            String tag=stale.revalidationTag(session,target,session.elapsed.getAsLong());
             if(tag==null)throw bad("missing stale validator");
             return tag;
         }
@@ -475,11 +477,25 @@ public final class SecureHttps {
                 .getBytes(StandardCharsets.US_ASCII);
         }
         ResponsePolicy receive(InputStream input,LongSupplier wallMillis)throws IOException{
-            if(!requested||read)throw bad("unsolicited 304");
+            return receive(input,wallMillis,false);
+        }
+        ResponsePolicy receiveDocument(InputStream input,LongSupplier wallMillis)throws IOException{
+            return receive(input,wallMillis,true);
+        }
+        private ResponsePolicy receive(InputStream input,LongSupplier wallMillis,boolean document)throws IOException{
+            if(!requested||read)throw bad("unsolicited validation");
             read=true;
             requireStale();
             Framing f=new Framing(input);
-            Headers headers=new Headers(f,probe);
+            Headers headers=new Headers(f,probe,false,stale);
+            if(document&&headers.code==200){
+                if(headers.fields.containsKey("location"))throw bad("conditional redirect refused");
+                Page page=readBody(f,headers,false,false,probe,wallMillis).page(target);
+                if(f.in.read()!=-1)throw bad("trailing conditional bytes");
+                requireStale();
+                replacement=page;
+                return page.policy;
+            }
             if(headers.code!=304||headers.noStore||headers.hasCsp||probe.blocked||f.in.read()!=-1)
                 throw bad("conditional response rejected");
             ResponsePolicy next=probe.finish(false,true,wallMillis.getAsLong());
@@ -488,11 +504,18 @@ public final class SecureHttps {
             validated=next;
             return next;
         }
+        Page replacement(ResponsePolicy result){
+            return replacement!=null&&replacement.policy==result?replacement:null;
+        }
         boolean accepted(ResponsePolicy result){return result!=null&&validated==result;}
     }
     static ResponsePolicy validateConditional(Conditional c,Cancellation cancel)throws IOException{
         return transfer(cancel,context->exchange(context,c.target,cancel,c::request,
             input->c.receive(input,System::currentTimeMillis)));
+    }
+    static ResponsePolicy validateDocument(Conditional c,Cancellation cancel)throws IOException{
+        return transfer(cancel,context->exchange(context,c.target,cancel,c::request,
+            input->c.receiveDocument(input,System::currentTimeMillis)));
     }
     static byte[] fetchPng(RouteGate.Approved approved,Cancellation cancel)throws IOException{
         URI target=ImageRequest.checked(approved);
@@ -657,6 +680,10 @@ public final class SecureHttps {
         }
         Framing f=new Framing(input);
         Headers headers=new Headers(f,probe);
+        return readBody(f,headers,inheritedNoStore,inheritedCsp,probe,wallMillis);
+    }
+    private static Response readBody(Framing f,Headers headers,boolean inheritedNoStore,boolean inheritedCsp,
+                                     CacheProbe probe,LongSupplier wallMillis)throws IOException{
         int code=headers.code;
         Map<String,String> h=headers.fields;
         boolean noStore=inheritedNoStore||headers.noStore,hasCsp=inheritedCsp||headers.hasCsp;
@@ -732,10 +759,14 @@ public final class SecureHttps {
         final Map<String,String> fields=new HashMap<>();
         boolean noStore,hasCsp,unsafeImage;
         Headers(Framing f,CacheProbe probe)throws IOException{this(f,probe,false);}
-        Headers(Framing f,CacheProbe probe,boolean download)throws IOException{
+        Headers(Framing f,CacheProbe probe,boolean download)throws IOException{this(f,probe,download,null);}
+        Headers(Framing f,CacheProbe probe,boolean download,ResponsePolicy stale)throws IOException{
             String status=f.line();
             if(!status.matches("HTTP/1\\.[01] [0-9]{3}(?: [ -~]*)?"))throw bad("status line");
             code=Integer.parseInt(status.substring(9,12));
+            // Select the 304 allowlist before consuming any headers. A 200 gets its own
+            // complete normal policy, with the original request start time and no inherited age.
+            if(code==304&&stale!=null)probe.previous=stale;
             for(int i=0;;i++){
                 String line=f.line();if(line.isEmpty())break;
                 if(i>=MAX_HEADERS)throw bad("header count");

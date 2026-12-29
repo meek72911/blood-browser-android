@@ -1,6 +1,10 @@
-# Conditional document cache candidate for 0.9.0
+# Conditional document validation in 0.9.1
 
-Isolated Java worker adapter. No Activity, navigation, cookie or download wiring. Tests use an injected response stream and generated test keys. No network or Android execution has been measured.
+The app offers one explicit check only after an eligible session cache hit. The confirmation binds the URL, session, browser entry and opaque record identity. The worker checks identity under the owner lock before selecting a validator. A displaced version cannot send its successor’s ETag. The UI cancels on pause, layout invalidation, navigation or profile change.
+
+A matching 304 authenticates and returns the prior bytes. One full 200 response may replace the page after the normal bounded checks. No subsequent automatic request or redirect is allowed. A no-store replacement loses the stored record and remains transient. Neither response grants image, download or script authority. The metadata-only branch below remains an isolated test path. Run bash build.sh for both worker variants. Real Android site and storage behavior is unverified.
+
+## Earlier metadata-only contract (isolated tests)
 
 ## Integration contract
 
@@ -24,7 +28,7 @@ The initial public response and its 304 validation both permit at most one Conne
 
 An exact legacy, enforcing or report-only policy field (including underscore aliases) sets hasCsp. Decoded HTML containing a NUL, http-equiv or http_equiv also sets that conservative signal. This can reject harmless text, comments or refresh metadata. This lexical check cannot prove a policy is absent and must not be used to authorize execution. Plain text rendered through escaping remains eligible on the other checks. Tests exercise both identity and gzip paths.
 
-## Reproduce
+## Reproduce the metadata checks
 
 ~~~bash
 set -eo pipefail

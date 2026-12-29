@@ -1,0 +1,10 @@
+namespace reader_session
+
+test "old and frame-bound direct Session paint signatures" {
+    let s=Session.new()
+    let output:Vec<u8>=[]
+    let meta:Vec<u32>=Vec.filled(4,0u32)
+    assert s.paint(1,0,mut output,mut meta)==-2
+    assert s.paint(1,0,mut output,mut meta,42)==-2
+    assert output.is_empty() && meta[0]==0
+}

@@ -137,6 +137,7 @@ priv fn insert_picture(mut p:Page,bytes:[u8]) -> i32 {
     let _=p.images.add_node(node,move pic)
     p.selected_image=base.NO_NODE
     p.resource_blocked=true
+    p.frame_seq=0
     p.cache.forget_scene()
     0
 }

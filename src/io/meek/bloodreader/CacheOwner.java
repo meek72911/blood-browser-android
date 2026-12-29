@@ -70,6 +70,8 @@ final class CacheOwner implements AutoCloseable {
     }
 
     private static final class Entry {
+        // A tab can keep this opaque token without retaining the record, URL or validator.
+        final Object identity=new Object();
         final String id=UUID.randomUUID().toString();
         final int length;
         final URI url;
@@ -113,17 +115,27 @@ final class CacheOwner implements AutoCloseable {
         return now;
     }
 
-    /** A fresh hit is a new copy of the renderer input. Never serve stale bytes. */
-    synchronized byte[] lookup(SecureHttps.CacheSession owner,RouteGate.Approved route,boolean sensitive){
+    static final class Hit {
+        final byte[] html;
+        final Object recordIdentity;
+        private Hit(byte[] bytes,Entry e){html=bytes;recordIdentity=e.identity;}
+    }
+    byte[] lookup(SecureHttps.CacheSession owner,RouteGate.Approved route,boolean sensitive){
+        Hit hit=lookupHit(owner,route,sensitive,null);
+        return hit==null?null:hit.html;
+    }
+    /** Return bytes and the matching in-memory identity atomically. Recheck identity after a 304. */
+    synchronized Hit lookupHit(SecureHttps.CacheSession owner,RouteGate.Approved route,boolean sensitive,
+                               Object expected){
         if(closed||owner!=session||sensitive)return null;
         byte[] plain=null;
         try{
             String url=key(route);
             long now=prune();
             Entry e=index.get(url);
-            if(e==null||!e.policy.reusableFor(session,e.url,now))return null;
+            if(e==null||(expected!=null&&e.identity!=expected)||!e.policy.reusableFor(session,e.url,now))return null;
             plain=store.read(e);
-            if(e.policy.reusableFor(session,e.url,prune()))return plain;
+            if(e.policy.reusableFor(session,e.url,prune())&&index.get(url)==e)return new Hit(plain,e);
         }catch(Exception failed){close();}
         if(plain!=null)Arrays.fill(plain,(byte)0);
         return null;
@@ -154,17 +166,32 @@ final class CacheOwner implements AutoCloseable {
     }
     boolean refresh(SecureHttps.CacheSession owner,RouteGate.Approved route,boolean sensitive,
                     BooleanSupplier stillAllowed,SecureHttps.Cancellation cancel,ValidationWire wire){
+        return refresh(owner,route,sensitive,stillAllowed,cancel,wire,null,null);
+    }
+    interface Replacement {boolean commit(SecureHttps.Page page)throws IOException;}
+    boolean refresh(SecureHttps.CacheSession owner,RouteGate.Approved route,boolean sensitive,
+                    BooleanSupplier stillAllowed,SecureHttps.Cancellation cancel,ValidationWire wire,
+                    Object expected,Replacement replacement){
         final Object token=new Object();
         final Entry entry;
         final String url;
         synchronized(this){
             if(closed||owner!=session||sensitive||stillAllowed==null||cancel==null||wire==null||
-               pending!=null||validating!=null)return false;
+               pending!=null||validating!=null||(replacement==null)!=(expected==null))return false;
             try{
                 url=key(route);
+                if(expected!=null){
+                    // Refuse a displaced record before touching its successor, including LRU order.
+                    boolean match=false;
+                    for(Entry e:index.values())if(e.identity==expected&&e.url.toString().equals(url)){
+                        match=true;break;
+                    }
+                    if(!match)return false;
+                }
                 long now=prune();
                 entry=index.get(url);
-                if(entry==null||entry.policy.revalidationTag(session,entry.url,now)==null)return false;
+                if(entry==null||(expected!=null&&entry.identity!=expected)||
+                   entry.policy.revalidationTag(session,entry.url,now)==null)return false;
             }catch(Exception failure){close();return false;}
             validating=token;
         }
@@ -176,10 +203,17 @@ final class CacheOwner implements AutoCloseable {
             SecureHttps.ResponsePolicy next=wire.execute(request,cancel);
             synchronized(this){
                 cancel.check();
-                if(!request.accepted(next)||!current(token,entry,stillAllowed))return false;
+                if(!current(token,entry,stillAllowed))return false;
                 long now=prune();
                 if(entry.policy.revalidationTag(session,entry.url,now)==null||
-                   !next.reusableFor(session,entry.url,now))return false;
+                   !current(token,entry,stillAllowed))return false;
+                SecureHttps.Page changed=request.replacement(next);
+                if(changed!=null){
+                    // Still under the owner lock. The callback uses begin to retire the
+                    // exact stale ticket before installing the new representation.
+                    return replacement!=null&&replacement.commit(changed);
+                }
+                if(!request.accepted(next)||!next.reusableFor(session,entry.url,now))return false;
                 entry.policy=next;
                 accepted=true;
                 return true;

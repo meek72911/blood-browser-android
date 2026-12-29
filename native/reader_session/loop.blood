@@ -17,6 +17,7 @@ extern service SealedTransport {
 // op9 IMAGE_REF uses zero arguments. Return 1..2048 untrusted UTF8 DOM src bytes and four zeros.
 // op10 INSERT_IMAGE takes a 1..12288 byte PNG after discovery. Status only, no output.
 // op11 UPDATE_TEXT fields 4,5 are ID and class byte lengths. Payload is ID, class, text.
+// op12 BUTTON uses fields 4,5 for CSS x,y, 6 for the displayed PAINT sequence, 7 for its scroll.
 // One owner thread enters this export once; no global state or cross-thread mutation.
 // Each PAINT lends the checked bitmap pixels to reply only until it returns.
 // Control replies use their own bounded bytes. The host enforces deadlines.
@@ -43,13 +44,13 @@ pub fn session_loop(ctx:std.ffi.Ptr<u8>) -> i32 needs {SealedTransport} {
         }
         last_seq=seq
         // Reject truncating u64->u32 casts and ambiguous trailing fields.
-        if header[4]>1080 || header[5]>1920 || header[6]>16 || header[7]>16384 || len>65536 {
+        if header[4]>1080 || header[5]>1920 || (op!=12 && header[6]>16) || header[7]>16384 || len>65536 {
             if SealedTransport.reply(ctx,gen,seq,-1,[],[])!=0 {return -22}
             continue
         }
         let w=header[4].to_u32()
         let h=header[5].to_u32()
-        let q=header[6].to_u32()
+        let q=if op==12 {0u32} else {header[6].to_u32()}
         let y=header[7].to_u32()
         // Keep this owner inside the loop so the frame is dropped before next().
         let output:Vec<u8> = []
@@ -64,7 +65,7 @@ pub fn session_loop(ctx:std.ffi.Ptr<u8>) -> i32 needs {SealedTransport} {
             }
         } else if op==2 {
             if len!=0 || w!=0 || h!=0 || q!=0 {rc=-1}
-            else {rc=s.paint(gen,y,mut output,mut meta)}
+            else {rc=s.paint(gen,y,mut output,mut meta,seq)}
         } else if op==3 {
             if len!=0 || w!=0 || h!=0 || q!=0 || y!=0 {rc=-1}
             else {rc=s.close(gen)}
@@ -104,12 +105,19 @@ pub fn session_loop(ctx:std.ffi.Ptr<u8>) -> i32 needs {SealedTransport} {
         } else if op==11 {
             if len==0 || len>2176 || q!=0 || y!=0 {rc=-1}
             else {rc=s.update_text(gen,w,h,html[0..len])}
+        } else if op==12 {
+            if len!=0 || header[6]==0 {rc=-1}
+            else {
+                output=Vec.filled(64,0u8)
+                rc=s.button(gen,w,h,y,header[6],mut output)
+                for i in 0..4 {meta[i]=0}
+            }
         } else if op==5 {
             if len!=0 || w!=0 || h!=0 || q!=0 || y!=0 {return -21}
             if SealedTransport.reply(ctx,gen,seq,0,[],[])!=0 {return -22}
             return 0
         } else {rc=-1}
-        if (op==2 || op==6 || op==7 || op==8 || op==9) && rc>0 {
+        if (op==2 || op==6 || op==7 || op==8 || op==9 || op==12) && rc>0 {
             if rc.to_u64()>output.len() || rc>12000000 {return -23}
             if SealedTransport.reply(ctx,gen,seq,rc,meta,output[0..rc.to_u64()])!=0 {return -22}
         } else {

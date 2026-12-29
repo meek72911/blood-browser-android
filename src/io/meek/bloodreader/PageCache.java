@@ -26,7 +26,12 @@ final class PageCache {
     private volatile int generation;
     private CacheDisk disk;
 
+    final CacheOwner.ValidationWire validationWire;
     PageCache(Store store,Consumer<String> notice){
+        this(store,notice,SecureHttps::validateDocument);
+    }
+    PageCache(Store store,Consumer<String> notice,CacheOwner.ValidationWire wire){
+        validationWire=wire;
         this.store=store;this.notice=notice;
     }
     static PageCache android(Context app,Consumer<String> notice){

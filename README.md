@@ -1,6 +1,6 @@
 # Blood Browser for Android
 
-This is an experimental ARM64 browser for small, public static documents. It is a source snapshot of Android 0.9.0. **Do not use it for accounts, secrets or everyday browsing.** It has no page JavaScript, general form support, general remote subresource loader, cookies, durable HTTP cache, media playback, background download manager or third-party extensions. Public Android browsing and device frame pacing have yet to be verified.
+This is an experimental ARM64 browser for small, public static documents. It is a source snapshot of Android 0.9.1. **Do not use it for accounts, secrets or everyday browsing.** It has no page JavaScript, general form support, general remote subresource loader, cookies, durable HTTP cache, media playback, background download manager or third-party extensions. Public Android browsing and device frame pacing have yet to be verified.
 
 The isolated rendering service uses Blood for HTML, CSS, layout, font shaping, retained scene painting, text-link detection, section targets, simple search discovery and one restricted inline or manually requested PNG per document. Android Java handles the Activity, tabs, prompts, public HTTPS policy, platform TLS, optional encrypted sessions and bitmap presentation. A small C bridge carries bounded commands over JNI. There is no WebView or remote image service.
 
@@ -12,7 +12,7 @@ The **Load page image** menu item checks for a small, fixed-size PNG on the curr
 
 On eligible pages **Downloads** lists same-origin links without queries, including explicit download links. Review the full path before making a request. Only one public, anonymous foreground transfer up to 32 MiB is supported. Pause and resume require a compatible server. Changing tabs or leaving the app can discard the job. The private temporary file is unlinked before data arrives but its bytes are unencrypted. Pick a trusted destination and a name ending in .bin. A SHA-256 readback comparison detects copy errors. It cannot establish that a file is safe. A provider error may leave an incomplete file. No automatic opening. The transport, file picker and upgrade behavior still need physical testing.
 
-The retained renderer can now apply bounded text and class changes. The Android command path has no public script injection API and no page runtime. The [native update test](docs/DOM-UPDATE.md) uses synthetic commands. Cookies, conditional validator requests and CSP provenance diagnostics are disconnected from browsing.
+The retained renderer can now apply bounded text and class changes. The Android command path has no public script injection API and no page runtime. The [native update test](docs/DOM-UPDATE.md) uses synthetic commands. Cookies and CSP provenance diagnostics are disconnected from browsing.
 
 ## Foreground page cache
 
@@ -21,6 +21,12 @@ Choose **⋯ → Encrypted page cache → Enable** in a normal tab. Revisit the 
 Leaving the Activity, opening private tabs, forgetting the profile or changing the tracker filter turns the cache off. Open normal tabs are separate. Cleanup is asynchronous and can fail. Use **Clear files** to retry. The URL index lives only in memory. Abnormal exit can leave encrypted files and a key until the next successful purge. File sizes and timing remain observable. No offline restart or cross-session reuse. See [navigation](docs/CACHED-PAGE.md) and [storage](docs/CACHE-DISK.md).
 
 The Blood rasterizer also avoids writing the white background twice on a newly initialized white viewport. The protection for dark canvases, isolated layers, display commands, clipping, damage tracking and work limits remains in place. Rendering is still CPU-based with Android bitmap presentation.
+
+## Explicit cache validation
+
+After a fresh cache hit in the current foreground session, choose **Check cached version**. The full URL appears before any request. An expired but still eligible record can send its strong ETag once. The server can use that identifier to recognize a visit. Only use this for public test content. A matching 304 reuses the authenticated cached body. A 200 can replace the displayed page. An unavailable, displaced or fresh record sends nothing. No redirects, automatic fallback request, credentials or new subresource permission. Reload continues to request a new copy.
+
+The [button lookup](qa/button/README.md) maps a tap to an untrusted ID for a restricted visible HTML button. It checks the document and exact displayed paint sequence. It does not run site scripts. General form controls and web event dispatch are missing. The retained adapter in the Activity is internal and inactive without a trusted event receiver.
 
 ## Reproduce from source
 

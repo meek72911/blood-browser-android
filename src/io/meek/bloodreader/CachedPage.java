@@ -8,11 +8,13 @@ import java.util.Arrays;
 final class CachedPage {
     final byte[] html;
     final String url;
+    final Object recordIdentity;
     final boolean noStore,imageAllowed,fromCache;
 
-    private CachedPage(byte[] html,String url,boolean noStore,boolean imageAllowed,boolean fromCache){
+    private CachedPage(byte[] html,String url,boolean noStore,boolean imageAllowed,Object recordIdentity){
         this.html=html;this.url=url;this.noStore=noStore;
-        this.imageAllowed=imageAllowed;this.fromCache=fromCache;
+        this.imageAllowed=imageAllowed;
+        this.recordIdentity=recordIdentity;this.fromCache=recordIdentity!=null;
     }
     interface FullGet {
         SecureHttps.Page fetch(String url,SecureHttps.Cancellation cancel,SecureHttps.Approval approval,
@@ -36,11 +38,11 @@ final class CachedPage {
         if(!route.initial(initial).toASCIIString().equals(initial))throw new IOException("Unapproved route");
         boolean query=route.url.getRawQuery()!=null;
         if(owner!=null&&!query&&!sensitive&&!forceReload){
-            byte[] fresh=owner.lookup(owner.session,route,false);
+            CacheOwner.Hit fresh=owner.lookupHit(owner.session,route,false,null);
             if(fresh!=null){
                 try{check(owner,cancel);}
-                catch(IOException stopped){Arrays.fill(fresh,(byte)0);throw stopped;}
-                return new CachedPage(fresh,initial,false,false,true);
+                catch(IOException stopped){Arrays.fill(fresh.html,(byte)0);throw stopped;}
+                return new CachedPage(fresh.html,initial,false,false,fresh.recordIdentity);
             }
         }
         check(owner,cancel);
@@ -80,7 +82,7 @@ final class CachedPage {
                 }
                 boolean image=!ephemeral&&!query&&end.url.getRawQuery()==null&&!page.hasCsp&&
                     page.contentType.split(";",2)[0].trim().equalsIgnoreCase("text/html");
-                return new CachedPage(html,destination,ephemeral,image,false);
+                return new CachedPage(html,destination,ephemeral,image,null);
             }catch(IOException stopped){Arrays.fill(html,(byte)0);throw stopped;}
         }finally{if(ticket!=null)owner.cancel(ticket);}
     }
