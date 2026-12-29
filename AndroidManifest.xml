@@ -1,0 +1,15 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="io.meek.bloodreader.webalpha" android:versionCode="9" android:versionName="0.8.7-web-alpha">
+<uses-sdk android:minSdkVersion="28" android:targetSdkVersion="36"/>
+<uses-permission android:name="android.permission.INTERNET"/>
+<application android:label="Blood Reader Web Alpha" android:icon="@drawable/launcher" android:theme="@android:style/Theme.Material.Light.NoActionBar" android:allowBackup="false" android:fullBackupContent="false" android:debuggable="false" android:usesCleartextTraffic="false" android:extractNativeLibs="false" android:supportsRtl="true">
+<activity android:name="io.meek.bloodreader.MainActivity" android:exported="true" android:launchMode="singleTask" android:configChanges="orientation|screenSize|keyboardHidden" android:windowSoftInputMode="adjustResize">
+<intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+<intent-filter>
+    <action android:name="android.intent.action.VIEW"/>
+    <category android:name="android.intent.category.DEFAULT"/>
+    <category android:name="android.intent.category.BROWSABLE"/>
+    <data android:scheme="https"/>
+</intent-filter>
+</activity>
+<service android:name="io.meek.bloodreader.RenderService" android:exported="false" android:isolatedProcess="true" android:process=":render"/>
+</application></manifest>

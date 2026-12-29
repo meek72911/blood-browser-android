@@ -1,0 +1,113 @@
+namespace reader_session
+
+// One tap queries the retained layout. No navigation, new parse, reflow,
+// rasterization or cross-document data here. The caller must validate the URL.
+priv fn eligible(s:css.ComputedStyle,ts:css.TextStyle) -> bool {
+    ts.pointer_events && ts.visibility is .Visible && ts.writing_mode is .HorizontalTb &&
+        s.opacity == 1.0 && !s.content_visibility_hidden && !s.content_visibility_auto &&
+        s.clip_path.is_empty() && s.mask_layers.is_empty() && s.filters.is_empty() &&
+        s.backdrop_filters.is_empty() && s.transform.is_empty() && s.blend == 0 &&
+        s.overflow_x is .Visible && s.overflow_y is .Visible && s.contain == 0 &&
+        !s.text_overflow_ellipsis && s.line_clamp == 0 && s.position is .Static
+}
+
+priv fn href(p:Page,node:base.NodeId,mut out:[u8]) -> i32 {
+    if node.is_none() || !(p.doc.at(node).kind is .Text) {return 0}
+    let at=p.doc.at(node).parent
+    let target=base.NO_NODE
+    while at.is_some() {
+        let el:view dom.Node=p.doc.at(at)
+        if el.kind is .Document {break}
+        if !(el.kind is .Element) || !(el.ns is .Html) || el.name==base.atom.BUTTON {return 0}
+        for attr in el.attrs {
+            let key=p.doc.atoms.text(attr.name)
+            if key=="hidden" || key=="inert" || key=="download" || key=="contenteditable" {return 0}
+        }
+        // Covers display:contents ancestors that have no box.
+        let ix=p.styles.of_node[at.ix]
+        if ix>=p.styles.pool.len() {return 0}
+        let st:view css.ComputedStyle=p.styles.pool[ix]
+        if !eligible(st,p.styles.texts[st.text]) {return 0}
+        if el.name==base.atom.A {
+            if target.is_some() {return 0}
+            target=at
+        }
+        at=el.parent
+    }
+    if target.is_none() {return 0}
+    let .Some(raw)=p.doc.attr(target,base.atom.HREF) else {return 0}
+    if raw.len()==0 || raw.len()>2048 || raw.len()>out.len() {return 0}
+    for i in 0..raw.len() {out[i]=raw.byte(i)}
+    raw.len().to_i32()
+}
+
+// Use the same block origin and scroll offset as paint.paint_frag. A unique
+// text run must own the point and every other covering box must be its ancestor.
+// A transform or multi-column flow can move content into the point from outside
+// ordinary layout bounds. Defer those pages to the explicit Links list.
+priv fn text_link(p:Page,x:f32,y:f32,mut out:[u8]) -> i32 {
+    let t:view layout.Tree=p.tree
+    let covers:Vec<bool> = Vec.filled(t.boxes.len(),false)
+    let hit=layout.NONE
+    for i in 0..t.boxes.len() {
+        let box:view layout.LBox=t.boxes[i]
+        if box.kind is .Viewport {continue}
+        if box.style>=p.styles.pool.len() {return 0}
+        let st:view css.ComputedStyle=p.styles.pool[box.style]
+        if !st.transform.is_empty() || st.perspective || st.column_count>0 ||
+            !(st.column_width is .Auto) || !st.filters.is_empty() {return 0}
+        let r=t.page_rect(i.to_u32())
+        if r.contains(x,y) {covers[i]=true}
+        let dx=x-r.x+box.scroll_x
+        let dy=y-r.y+box.scroll_y
+        for l in box.lines_from..box.lines_to {
+            let line=t.lines[l]
+            for f in line.from..line.to {
+                let fr=t.frags[f]
+                if !(dx>=fr.x && dx<fr.x+fr.w && dy>=fr.y && dy<fr.y+fr.h) {continue}
+                covers[fr.box]=true
+                if fr.run==layout.NONE {continue}
+                if hit!=layout.NONE || !(t.boxes[fr.box].kind is .Text) ||
+                    fr.text_from>=fr.text_to || fr.text_to>t.text.len() {return 0}
+                let run:view fonts.Run=t.runs[fr.run]
+                if run.glyphs.is_empty() || run.size<1.0 {return 0}
+                for g in run.glyphs {if g.id==0 {return 0}}
+                let nonspace=false
+                for c in t.text.view_of()[fr.text_from..fr.text_to] {
+                    if c>32 {nonspace=true; break}
+                }
+                if !nonspace {return 0}
+                hit=fr.box
+            }
+        }
+    }
+    if hit==layout.NONE {return 0}
+    let b=hit
+    while b!=layout.NONE {
+        let box:view layout.LBox=t.boxes[b]
+        if box.kind is .Viewport {break}
+        let st:view css.ComputedStyle=p.styles.pool[box.style]
+        let ts:view css.TextStyle=p.styles.texts[st.text]
+        if !(box.pseudo is .None) || !eligible(st,ts) {return 0}
+        if b==hit && (ts.fill ?? ts.color).a!=255 {return 0}
+        covers[b]=false
+        b=box.parent
+    }
+    if covers.contains(true) {return 0}
+    href(p,t.boxes[hit].node,mut out)
+}
+
+pub fn Session.hit(mut s:Session,generation:u64,x:u32,y:u32,scroll:u32,mut out:[u8]) -> i32 {
+    if generation==0 || generation!=s.active {return -2}
+    if x>=s.width || y>=s.height || scroll>s.page_h-s.height {return -1}
+    let owned=std.mem.replace(mut s.page,Option<Page>.None)
+    match move owned {
+        .None => {s.active=0; -2}
+        .Some(p) => {
+            p.tree.repin(base.Point {x:0.0,y:scroll.to_f32()})
+            let rc=text_link(p,x.to_f32()+0.5,(scroll+y).to_f32()+0.5,mut out)
+            s.page=.Some(move p)
+            rc
+        }
+    }
+}

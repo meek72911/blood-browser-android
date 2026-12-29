@@ -1,0 +1,58 @@
+namespace reader_session
+
+// Host experiment. One matching source per document, including failed attempts.
+priv fn still_png(b:[u8]) -> bool {
+    if b.len()<45 || b.len()>12288 || std.bytes.load_u32_be(b,0)!=0x89504e47 ||
+       std.bytes.load_u32_be(b,4)!=0x0d0a1a0a || std.bytes.load_u32_be(b,8)!=13 ||
+       !b[12..16].eq(b"IHDR") {return false}
+    let w=std.bytes.load_u32_be(b,16)
+    let h=std.bytes.load_u32_be(b,20)
+    if w==0 || h==0 || w>512 || h>512 || w.to_u64()*h.to_u64()>16384 {return false}
+    // Restrict to non-interlaced RGB8 and RGBA8. Refuse all ancillary chunks, including APNG.
+    if b[24]!=8 || (b[25]!=2 && b[25]!=6) || b[26]!=0 || b[27]!=0 || b[28]!=0 {return false}
+    let at=33u64
+    let chunks=1u32
+    while at+12<=b.len() && chunks<64 {
+        chunks+=1
+        let size=std.bytes.load_u32_be(b,at).to_u64()
+        let tag=b[at+4..at+8]
+        if tag.eq(b"IEND") {return chunks>=3 && size==0 && at+12==b.len()}
+        if !tag.eq(b"IDAT") || size>b.len()-at-12 {return false}
+        at+=size+12
+    }
+    false
+}
+
+priv fn inline_png(src:str) -> Option<paint.Picture> {
+    let prefix="data:image/png;base64,"
+    if !src.starts_with(prefix) || src.len()<=prefix.len() || src.len()>prefix.len()+16384 {return .None}
+    let text:Vec<u8>=[]
+    for i in prefix.len()..src.len() {text.push(src.byte(i))}
+    let bytes=try {std.enc.base64_decode_vec_with(text,.Standard,.Strict)?}
+        catch {std.Malformed { .. } => return .None}
+    if !still_png(bytes) {return .None}
+    let caps=image.Caps {max_pixels:16384,max_chunks:64}
+    let img=try {image.png_decode(bytes,caps,.Libpng)?}
+        catch {image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => return .None}
+    let w=img.w
+    let h=img.h
+    if w==0 || h==0 || w.to_u64()*h.to_u64()>16384 || img.pixels.len()!=4*w.to_u64()*h.to_u64() {return .None}
+    let px=move img.pixels
+    paint.premultiply(mut px)
+    .Some(.Pixels(raster.Bitmap {w,h,px:move px}))
+}
+
+priv fn attach_inline(d:dom.Document,mut images:paint.Images,mut sizes:Map<u32,layout.Replaced>) {
+    let node=d.next_in(d.root,d.root)
+    while node.is_some() {
+        if d.is_element(node,base.atom.IMG) && d.attr(node,base.atom.SRC) is .Some(src) &&
+                src.starts_with("data:image/png;base64,") {
+            if inline_png(src) is .Some(pic) {
+                sizes.insert(node.ix,pic.natural())
+                let _=images.add_node(node,move pic)
+            }
+            return
+        }
+        node=d.next_in(node,d.root)
+    }
+}

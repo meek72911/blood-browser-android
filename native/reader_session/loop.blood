@@ -1,0 +1,104 @@
+namespace reader_session
+
+extern service SealedTransport {
+    fn next(ctx:std.ffi.Ptr<u8>, mut header:[u64], mut html:[u8]) -> i32 = "reader_take_command"
+    fn reply(ctx:std.ffi.Ptr<u8>,generation:u64,sequence:u64,status:i32,meta:[u32],pixels:[u8]) -> i32 = "reader_emit_reply"
+}
+
+// header: [schema=1, op, generation_or_fence, seq, css_w,css_h,q,scroll_y,html_len]
+// op1 OPEN,2 PAINT,3 CLOSE,4 RESET,5 STOP. next returns 1 command, 0 EOF, <0 fatal.
+// op6 HIT reuses fields 4,5 as integer viewport CSS x,y and field 7 as paint scroll.
+// Success returns [0,0,0,0] plus raw href UTF-8. No hit returns zero with no payload.
+// op7 FRAGMENT takes 1..512 bytes of decoded UTF-8 in html, zero geometry.
+// Success returns four zeros in metadata and four little-endian CSS y bytes.
+// op8 SEARCH takes no extra fields or bytes. Success returns UTF-8 action
+// followed by field name, with [action bytes,name bytes,0,0] metadata.
+// status of Session operations preserved. reply copies slices synchronously, never retains them.
+// One owner thread enters this export once; no global state or cross-thread mutation.
+// Each PAINT lends the checked bitmap pixels to reply only until it returns.
+// Control replies use their own bounded bytes. The host enforces deadlines.
+@export("blood_reader_session_loop")
+pub fn session_loop(ctx:std.ffi.Ptr<u8>) -> i32 needs {SealedTransport} {
+    let s=Session.new()
+    let header:Vec<u64> = Vec.filled(9,0u64)
+    let html:Vec<u8> = Vec.filled(65536,0u8)
+    let meta:Vec<u32> = Vec.filled(4,0u32)
+    let last_seq=0u64
+    while true {
+        for i in 0..header.len() {header[i]=0}
+        let next=SealedTransport.next(ctx,mut header,mut html)
+        if next==0 {return 0}
+        if next!=1 {return -20}
+        if header[0]!=1 {return -21}
+        let op=header[1]
+        let gen=header[2]
+        let seq=header[3]
+        let len=header[8]
+        if seq==0 || seq<=last_seq {
+            if SealedTransport.reply(ctx,gen,seq,-2,[],[])!=0 {return -22}
+            continue
+        }
+        last_seq=seq
+        // Reject truncating u64->u32 casts and ambiguous trailing fields.
+        if header[4]>1080 || header[5]>1920 || header[6]>16 || header[7]>16384 || len>65536 {
+            if SealedTransport.reply(ctx,gen,seq,-1,[],[])!=0 {return -22}
+            continue
+        }
+        let w=header[4].to_u32()
+        let h=header[5].to_u32()
+        let q=header[6].to_u32()
+        let y=header[7].to_u32()
+        // Keep this owner inside the loop so the frame is dropped before next().
+        let output:Vec<u8> = []
+        let rc=0i32
+        if op==1 {
+            if w==0 || h==0 || q<4 || len==0 || y!=0 {rc=-1}
+            else {
+                let pw=(w*q+3)/4
+                let ph=(h*q+3)/4
+                if pw.to_u64()*ph.to_u64()>3000000 {rc=-1}
+                else {rc=s.open(gen,html[0..len],w,h,q)}
+            }
+        } else if op==2 {
+            if len!=0 || w!=0 || h!=0 || q!=0 {rc=-1}
+            else {rc=s.paint(gen,y,mut output,mut meta)}
+        } else if op==3 {
+            if len!=0 || w!=0 || h!=0 || q!=0 || y!=0 {rc=-1}
+            else {rc=s.close(gen)}
+        } else if op==4 {
+            if len!=0 || w!=0 || h!=0 || q!=0 || y!=0 {rc=-1}
+            else {rc=s.reset(gen)}
+        } else if op==6 {
+            if len!=0 || q!=0 {rc=-1}
+            else {
+                output=Vec.filled(2048,0u8)
+                rc=s.hit(gen,w,h,y,mut output)
+                for i in 0..4 {meta[i]=0}
+            }
+        } else if op==7 {
+            if len==0 || len>512 || w!=0 || h!=0 || q!=0 || y!=0 {rc=-1}
+            else {
+                output=Vec.filled(4,0u8)
+                rc=s.fragment(gen,html[0..len],mut output)
+                for i in 0..4 {meta[i]=0}
+            }
+        } else if op==8 {
+            if len!=0 || w!=0 || h!=0 || q!=0 || y!=0 {rc=-1}
+            else {
+                output=Vec.filled(2048,0u8)
+                rc=s.search(gen,mut output,mut meta)
+            }
+        } else if op==5 {
+            if len!=0 || w!=0 || h!=0 || q!=0 || y!=0 {return -21}
+            if SealedTransport.reply(ctx,gen,seq,0,[],[])!=0 {return -22}
+            return 0
+        } else {rc=-1}
+        if (op==2 || op==6 || op==7 || op==8) && rc>0 {
+            if rc.to_u64()>output.len() || rc>12000000 {return -23}
+            if SealedTransport.reply(ctx,gen,seq,rc,meta,output[0..rc.to_u64()])!=0 {return -22}
+        } else {
+            if SealedTransport.reply(ctx,gen,seq,rc,[],[])!=0 {return -22}
+        }
+    }
+    0
+}

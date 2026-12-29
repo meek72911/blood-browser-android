@@ -1,0 +1,140 @@
+namespace reader_session
+
+// Sequential, one-owner native module. No FFI state pointers, globals, external resources,
+// or unsafe operations. Host process must isolate/kill on deadline or unexpected trap.
+// OPEN requires monotonically increasing nonzero generation. Invalid argument/stale commands
+// preserve current page. Valid new OPEN closes old page before parsing, and an engine rejection
+// consumes its generation and leaves no active page. CLOSE must match active generation.
+// RESET advances high-water generation and drops page. A stale SCROLL/CLOSE never reads pixels.
+// A checked paint error leaves the empty result vector and metadata untouched.
+priv struct Page {
+    doc:dom.Document
+    styles:css.Styles
+    tree:layout.Tree
+    db:fonts.FontDb
+    images:paint.Images
+    cache:paint.Cache
+}
+priv enum Prepared { Ready(Page), ParserCut, LayoutInvalid }
+
+pub struct Session {
+    priv page:Option<Page> = .None
+    priv highwater:u64 = 0
+    priv active:u64 = 0
+    priv width:u32 = 0
+    priv height:u32 = 0
+    priv q:u32 = 0
+    priv page_h:u32 = 0
+    pub opens:u64 = 0
+    pub paints:u64 = 0
+}
+pub fn Session.new() -> Session { Session {} }
+pub fn Session.active(s:Session) -> u64 { s.active }
+
+priv fn valid_dims(w:u32,h:u32,q:u32) -> bool {
+    if w==0 || h==0 || w>1080 || h>1920 || q<4 || q>16 {return false}
+    let pxw=(w*q+3)/4
+    let pxh=(h*q+3)/4
+    pxw.to_u64()*pxh.to_u64()<=4194304
+}
+priv fn prepare(input:[u8],w:f32,h:f32) -> Prepared {
+    let doc=dom.Document.new()
+    let parser=html.Parser.new(html.Options {charset:"utf-8",scripting:false,shadow_roots:false,max_nodes:2048})
+    parser.feed(mut doc,input)
+    parser.finish()
+    while !(parser.run(mut doc) is .Done) {}
+    if parser.is_cut() {return .ParserCut}
+    let db=fonts.FontDb.new()
+    let engine=css.Engine.new(css.Media {width:w,height:h})
+    let sheets:Vec<css.Sheet>=[]
+    for node in doc.nodes {
+        if node.name==base.atom.STYLE && node.first.is_some() {sheets.push(css.parse_sheet(doc.at(node.first).text,""))}
+    }
+    engine.set_sheets(move sheets)
+    let styles=engine.style_all(mut doc)
+    let images=paint.Images.new()
+    let sizes:Map<u32,layout.Replaced>=Map.new()
+    attach_inline(doc,mut images,mut sizes)
+    let tree=layout.run(doc,styles,mut db,sizes,layout.Options {viewport:base.Size {w,h},max_boxes:2048})
+    if tree.cut || !tree.page.h.is_finite() || tree.page.h<0.0 || tree.page.h>16384.0 {return .LayoutInvalid}
+    .Ready(Page {doc:move doc,styles:move styles,tree:move tree,db:move db,images:move images,cache:paint.Cache.new()})
+}
+priv fn draw(mut p:Page,w:u32,h:u32,q:u32,y:u32,retained:bool) -> raster.Bitmap {
+    p.tree.repin(base.Point {x:0.0,y:y.to_f32()})
+    let opts=paint.Options {clip:base.Rect {x:0.0,y:y.to_f32(),w:w.to_f32(),h:h.to_f32()},scale:q.to_f32()/4.0}
+    if retained {
+        if p.tree.pins.is_empty() {p.cache.scene_for(1u32,1u64)}
+        else {p.cache.forget_scene()}
+        paint.render_with(mut p.cache,p.tree,p.doc,p.styles,mut p.db,p.images,opts)
+    } else {paint.render(p.tree,p.doc,p.styles,mut p.db,p.images,opts)}
+}
+pub fn Session.open(mut s:Session,generation:u64,input:[u8],w:u32,h:u32,q:u32) -> i32 {
+    if generation==0 || generation<=s.highwater {return -2}
+    if input.len()==0 || input.len()>65536 || !valid_dims(w,h,q) {return -1}
+    s.page=.None
+    s.active=0
+    s.highwater=generation
+    match prepare(input,w.to_f32(),h.to_f32()) {
+        .ParserCut => -3
+        .LayoutInvalid => -4
+        .Ready(p) => {
+            let page_h=p.tree.page.h.ceil().to_u32()
+            s.page_h=std.num.max(page_h,h)
+            s.width=w
+            s.height=h
+            s.q=q
+            s.page=.Some(move p)
+            s.active=generation
+            s.opens+=1
+            0
+        }
+    }
+}
+pub fn Session.close(mut s:Session,generation:u64) -> i32 {
+    if generation==0 || generation!=s.active {return -2}
+    s.page=.None
+    s.active=0
+    0
+}
+pub fn Session.reset(mut s:Session,fence:u64) -> i32 {
+    if fence==0 || fence<=s.highwater {return -2}
+    s.page=.None
+    s.active=0
+    s.highwater=fence
+    0
+}
+pub fn Session.paint(mut s:Session,generation:u64,scroll_y:u32,mut out:Vec<u8>,mut meta:[u32]) -> i32 {
+    if generation==0 || generation!=s.active {return -2}
+    let pxw=(s.width*s.q+3)/4
+    let pxh=(s.height*s.q+3)/4
+    let pixels=pxw.to_u64()*pxh.to_u64()
+    // The sealed transport caps one RGBA reply at 12,000,000 bytes.
+    if !out.is_empty() || meta.len()<4 || pixels>3000000 {return -1}
+    let y=std.num.min(scroll_y,s.page_h-s.height)
+    let owned=std.mem.replace(mut s.page,Option<Page>.None)
+    match move owned {
+        .None => {s.active=0; -6}
+        .Some(p) => {
+            let bitmap=draw(mut p,s.width,s.height,s.q,y,true)
+            if bitmap.w!=pxw || bitmap.h!=pxh || bitmap.px.len()!=pixels*4 {s.active=0; return -5}
+            out=move bitmap.px
+            meta[0]=s.page_h
+            meta[1]=y
+            meta[2]=pxw
+            meta[3]=pxh
+            s.page=.Some(move p)
+            s.paints+=1
+            (pixels*4).to_i32()
+        }
+    }
+}
+// Internal independent stateless reference: fresh prepare then fresh paint.Cache.
+priv fn reference(input:[u8],w:u32,h:u32,q:u32,scroll:u32) -> raster.Bitmap {
+    match prepare(input,w.to_f32(),h.to_f32()) {
+        .Ready(p) => {
+            let page=std.num.max(p.tree.page.h.ceil().to_u32(),h)
+            draw(mut p,w,h,q,std.num.min(scroll,page-h),false)
+        }
+        _ => {assert false; raster.Bitmap {w:0,h:0,px:[]}}
+    }
+}

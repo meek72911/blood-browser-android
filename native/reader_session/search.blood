@@ -1,0 +1,124 @@
+namespace reader_session
+
+// Structural discovery only. Both returned strings are untrusted.
+priv fn form_attr(d:dom.Document,n:base.NodeId,key:str) -> view str from {d} {
+    for attr in d.at(n).attrs {
+        if attr.ns is .None && d.atoms.text(attr.name)==key {return attr.value}
+    }
+    ""
+}
+
+priv fn optional_word(value:str,word:str) -> bool {
+    value.is_empty() || std.text.eq_ignore_ascii_case(value,word)
+}
+
+priv fn shown_control(p:Page,node:base.NodeId) -> bool {
+    if node.ix>=p.tree.of_node.len() || !fragment_path(p,node) {return false}
+    let box=p.tree.of_node[node.ix]
+    if box>=p.tree.boxes.len() {return false}
+    let .Some(r)=fragment_rect(p.tree,box) else {return false}
+    if !r.x.is_finite() || !r.y.is_finite() || !r.w.is_finite() || !r.h.is_finite() ||
+        r.w<4.0 || r.h<4.0 || r.right()<=0.0 || r.x>=p.tree.viewport.w ||
+        r.bottom()<=0.0 || (r.y>=p.tree.page.h && r.y>=p.tree.viewport.h) {return false}
+    let at=node
+    while at.is_some() && at!=p.doc.root {
+        let st:view css.ComputedStyle=p.styles.pool[p.styles.of_node[at.ix]]
+        let ts:view css.TextStyle=p.styles.texts[st.text]
+        if !ts.pointer_events || st.opacity!=1.0 || !(st.position is .Static) {return false}
+        for attr in p.doc.at(at).attrs {
+            let k=p.doc.atoms.text(attr.name)
+            if k=="disabled" || k=="inert" || k=="readonly" || k=="contenteditable" ||
+               k=="aria-hidden" || k=="aria-disabled" || k.starts_with("on") {return false}
+        }
+        at=p.doc.at(at).parent
+    }
+    true
+}
+
+priv fn safe_control(d:dom.Document,node:base.NodeId) -> bool {
+    for attr in d.at(node).attrs {
+        let k=d.atoms.text(attr.name)
+        if k.starts_with("form") || k=="dirname" || k=="multiple" || k=="list" || k=="pattern" ||
+            k=="minlength" || k=="maxlength" || k=="novalidate" || k=="is" || k=="popovertarget" ||
+            k=="command" || k=="commandfor" {return false}
+        if k=="autocomplete" && !std.text.eq_ignore_ascii_case(attr.value,"off") &&
+            !std.text.eq_ignore_ascii_case(attr.value,"on") {return false}
+    }
+    true
+}
+
+// The host still has to enforce exact origin, allowed host, canonical URL
+// and user confirmation. Do not return a query that could contain a secret.
+priv fn basic_action(value:str) -> bool {
+    if value.starts_with("//") || value.contains("#") || value.contains("?") {return false}
+    let first=true
+    for i in 0..value.len() {
+        let c=value.byte(i)
+        if c<=32 || c==127 || c==92 {return false}
+        if c=='/' {first=false}
+        if first && c==':' && !value.starts_with("https://") {return false}
+    }
+    true
+}
+
+priv fn search_info(p:Page,mut out:[u8],mut meta:[u32]) -> i32 {
+    let d:view dom.Document=p.doc
+    if !d.parser_forms.is_empty() {return 0}
+    let form=base.NO_NODE
+    let field=base.NO_NODE
+    let button=base.NO_NODE
+    let n=d.next_in(d.root,d.root)
+    while n.is_some() {
+        let el:view dom.Node=d.at(n)
+        if el.kind is .Element {
+            let tag=d.atoms.text(el.name)
+            if tag=="base" || tag=="select" || tag=="textarea" || tag=="object" || tag=="output" ||
+                tag=="fieldset" || tag=="datalist" || tag=="keygen" ||
+                d.has_attr(n,base.atom.FORM) || el.flags & dom.F_FORM_ASSOCIATED != 0 {return 0}
+            if tag=="form" {
+                if form.is_some() || !(el.ns is .Html) {return 0}
+                form=n
+            } else if tag=="input" {
+                if field.is_some() || !(el.ns is .Html) {return 0}
+                field=n
+            } else if tag=="button" {
+                if button.is_some() || !(el.ns is .Html) {return 0}
+                button=n
+            }
+        }
+        n=d.next_in(n,d.root)
+    }
+    if form.is_none() || field.is_none() || !d.is_inclusive_ancestor(form,field) {return 0}
+    if !safe_control(d,form) || !safe_control(d,field) || !shown_control(p,form) || !shown_control(p,field) {return 0}
+    if button.is_some() {
+        if !d.is_inclusive_ancestor(form,button) || !safe_control(d,button) || !shown_control(p,button) ||
+            d.has_attr(button,base.atom.NAME) || !optional_word(form_attr(d,button,"type"),"submit") {return 0}
+    }
+    if !optional_word(form_attr(d,form,"method"),"get") || !optional_word(form_attr(d,form,"target"),"_self") ||
+        !optional_word(form_attr(d,form,"enctype"),"application/x-www-form-urlencoded") ||
+        !optional_word(form_attr(d,form,"accept-charset"),"utf-8") {return 0}
+    let kind=form_attr(d,field,"type")
+    if !std.text.eq_ignore_ascii_case(kind,"search") &&
+        !(optional_word(kind,"text") && std.text.eq_ignore_ascii_case(form_attr(d,form,"role"),"search")) {return 0}
+    let action=form_attr(d,form,"action")
+    let name=form_attr(d,field,"name")
+    let len=action.len()+name.len()
+    if len>2048 || name.is_empty() || !basic_action(action) {return 0}
+    for i in 0..name.len() {
+        if name.byte(i)<=32 || name.byte(i)==127 {return 0}
+    }
+    for i in 0..action.len() {out[i]=action.byte(i)}
+    for i in 0..name.len() {out[action.len()+i]=name.byte(i)}
+    meta[0]=action.len().to_u32()
+    meta[1]=name.len().to_u32()
+    meta[2]=0
+    meta[3]=0
+    len.to_i32()
+}
+
+pub fn Session.search(s:Session,generation:u64,mut out:[u8],mut meta:[u32]) -> i32 {
+    if generation==0 || generation!=s.active {return -2}
+    if out.len()<2048 || meta.len()<4 {return -1}
+    if s.page is .Some(p) {return search_info(p,mut out,mut meta)}
+    -2
+}

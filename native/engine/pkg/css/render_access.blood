@@ -1,0 +1,10 @@
+namespace css
+
+// Blood 0.0.25 compatibility: keep Resolved fields sealed and expose only
+// the existing local lookup/keys and inheritance-parent semantics to layout/paint.
+pub fn render_local_value(st: Styles, id: u32, key: u16) -> Option<view Val> from { st } {
+    if id < st.resolved.len() { return st.resolved[id].props.get_view(key) }
+    .None
+}
+pub fn render_local_keys(st: Styles, id: u32) -> [u16] from { st } { st.resolved[id].props.keys_view() }
+pub fn render_parent(st: Styles, id: u32) -> u32 { st.resolved[id].parent }

@@ -1,0 +1,5 @@
+Package {
+ name:"reader_session", caps:[],
+ deps:[Dep {name:"image",source:.Blood},Dep {name:"base"},Dep {name:"dom"},Dep {name:"html"},Dep {name:"css"},Dep {name:"layout"},Dep {name:"paint"},Dep {name:"fonts"},Dep {name:"raster"}],
+ ffi:Ffi { symbols:["blood_reader_session_loop","reader_take_command","reader_emit_reply"], common:Link { c_sources:["transport.c"] } }
+}

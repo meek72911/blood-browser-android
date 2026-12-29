@@ -1,0 +1,87 @@
+namespace reader_session
+
+// The caller decodes percent escapes exactly once. Match DOM strings exactly,
+// without mutating the atom table, normalizing, case folding or resolving URLs.
+priv fn fragment_node(d:dom.Document,key:str) -> base.NodeId {
+    let .Some(atom)=d.atoms.find(key) else {return base.NO_NODE}
+    let first=d.by_id(d.root,atom)
+    if first.is_some() {return first}
+    let node=d.next_in(d.root,d.root)
+    while node.is_some() {
+        if d.is_element(node,base.atom.A) && d.attr(node,base.atom.NAME) is .Some(name) && name==key {
+            return node
+        }
+        node=d.next_in(node,d.root)
+    }
+    base.NO_NODE
+}
+
+// Fixed or sticky boxes can depend on whichever frame happened to paint last.
+// Nested clipping, transforms and columns require additional coordinate spaces.
+priv fn fragment_path(p:Page,node:base.NodeId) -> bool {
+    let at=node
+    while at.is_some() && at!=p.doc.root {
+        if at.ix>=p.styles.of_node.len() || p.doc.has_attr(at,base.atom.HIDDEN) {return false}
+        let index=p.styles.of_node[at.ix]
+        if index>=p.styles.pool.len() {return false}
+        let st:view css.ComputedStyle=p.styles.pool[index]
+        let ts:view css.TextStyle=p.styles.texts[st.text]
+        if !(ts.visibility is .Visible) || st.opacity<=0.0 || st.content_visibility_hidden ||
+            st.content_visibility_auto || st.position is .Fixed | .Sticky || !st.transform.is_empty() ||
+            st.perspective || !st.clip_path.is_empty() || !st.mask_layers.is_empty() ||
+            !st.filters.is_empty() || st.column_count>0 || !(st.column_width is .Auto) {return false}
+        if at!=node && (!(st.overflow_x is .Visible) || !(st.overflow_y is .Visible)) {return false}
+        at=p.doc.at(at).parent
+    }
+    at==p.doc.root
+}
+
+priv fn fragment_rect(t:layout.Tree,b:u32) -> Option<base.Rect> {
+    if !(t.boxes[b].kind is .Inline) {return .Some(t.page_rect(b))}
+    // Inline elements have no standalone rectangle. Use their first nonempty
+    // fragment relative to the owning block, exactly as in the paint pass.
+    for i in 0..t.boxes.len() {
+        let block:view layout.LBox=t.boxes[i]
+        for l in block.lines_from..block.lines_to {
+            let line=t.lines[l]
+            for f in line.from..line.to {
+                let fr=t.frags[f]
+                if fr.box==b && fr.w>0.0 && fr.h>0.0 {
+                    let r=t.page_rect(i.to_u32())
+                    return .Some(base.Rect {x:r.x-block.scroll_x+fr.x,y:r.y-block.scroll_y+fr.y,w:fr.w,h:fr.h})
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn fragment_offset(p:Page,key:str,limit:u32,mut out:[u8]) -> i32 {
+    let node=fragment_node(p.doc,key)
+    if node.is_none() || node.ix>=p.tree.of_node.len() {return 0}
+    let b=p.tree.of_node[node.ix]
+    if b>=p.tree.boxes.len() || !fragment_path(p,node) {return 0}
+    let .Some(r)=fragment_rect(p.tree,b) else {return 0}
+    if r.is_empty() || !r.x.is_finite() || !r.y.is_finite() || !r.w.is_finite() || !r.h.is_finite() ||
+        r.right()<=0.0 || r.x>=p.tree.viewport.w || r.bottom()<=0.0 || r.y>=p.tree.viewport.h+limit.to_f32() {return 0}
+    let y=if r.y<=0.0 {0u32} else {std.num.min(std.f32.floor(r.y).to_u32(),limit)}
+    out[0]=(y & 255).to_u8()
+    out[1]=((y >> 8) & 255).to_u8()
+    out[2]=((y >> 16) & 255).to_u8()
+    out[3]=(y >> 24).to_u8()
+    4
+}
+
+pub fn Session.fragment(s:Session,generation:u64,input:[u8],mut out:[u8]) -> i32 {
+    if generation==0 || generation!=s.active {return -2}
+    if input.len()==0 || input.len()>512 || out.len()<4 {return -1}
+    let bytes:Vec<u8> = Vec.with_capacity(input.len())
+    for byte in input {
+        if byte==0 {return -1}
+        bytes.push(byte)
+    }
+    let key=std.text.from_utf8(bytes) ?? ""
+    if key.is_empty() {return -1}
+    if s.page is .Some(p) {return fragment_offset(p,key,s.page_h-s.height,mut out)}
+    -2
+}

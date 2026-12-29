@@ -1,0 +1,40 @@
+# Blood Browser for Android
+
+This is an experimental ARM64 browser for small, public static documents. It is a source snapshot of Android 0.8.7. **Do not use it for accounts, secrets or everyday browsing.** It has no page JavaScript, general form support, remote subresource loader, cookies, durable HTTP cache, media playback, download manager or third-party extensions. Public Android browsing and device frame pacing have yet to be verified.
+
+The isolated rendering service uses Blood for HTML, CSS, layout, font shaping, retained scene painting, text-link detection, section targets, simple search discovery and one restricted inline PNG per document. Android Java handles the Activity, tabs, prompts, public HTTPS policy, platform TLS, optional encrypted sessions and bitmap presentation. A small C bridge carries bounded commands over JNI. There is no WebView or remote image service.
+
+## Using this build
+
+Enter a public HTTPS URL or search words in the address bar. Only a narrow URL subset and up to 64 KiB of UTF-8 HTML or plain text are supported. Search may encounter challenges. Review the destination before opening text links. The overflow menu can submit certain one-field GET searches. Query text is visible in the address. Private tabs cannot prevent network observers or keyboard software from seeing data.
+
+## Reproduce from source
+
+Use Linux x86-64, Java 21, ECJ 3.41.0, Python 3, Bash, GNU binutils, GCC, clang and LLD 19. Install Blood 0.0.25 on PATH and Android SDK platform 36, Build Tools 36.0.0 and NDK r27c. Set JAVA_HOME, ANDROID_HOME, ANDROID_NDK_HOME and ECJ to the local JDK, SDK, NDK and ECJ jar respectively. The first build fetches locked Blood packages. Use empty native build directories.
+
+~~~bash
+export JNI_INCLUDE="$JAVA_HOME/include" JNI_PLATFORM="$JAVA_HOME/include/linux"
+export ANDROID_CLANG="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang"
+export TOOLS="$ANDROID_HOME/build-tools/36.0.0"
+export ANDROID_JAR="$ANDROID_HOME/platforms/android-36/android.jar"
+bash native/build-retained.sh host ../host-build
+bash native/build-retained.sh android ../arm-build
+export HOST_JNI_DIR="$(realpath ../host-build/host)"
+bash qa/jni.sh
+python3 -B qa/inline-png/test.py "$HOST_JNI_DIR/libbloodsession.so"
+mkdir -p prebuilt/retained
+cp ../arm-build/android/{libbloodsession.so,libbloodreader_jni.so,SHA256SUMS} prebuilt/retained/
+bash build.sh
+~~~
+
+The Android build compiles the app and Java fixtures, checks the native pair and produces an **unsigned** APK. The manifest keeps the original application ID. This repository contains no signing material or APK. Building your own version does not make it an upgrade for an existing installation. Preserve any existing profile. Use a separate test environment.
+
+The host checks exercise Linux JNI and synthetic documents. No real phone, 120 Hz, battery, GPU or Android site compatibility results are claimed. The local interaction fixture in qa/device/page.html is an open acceptance test. Its click requires JavaScript and does not work here.
+
+## Source and licenses
+
+The renderer is derived from the [Context.dev Blood Browser engine](https://github.com/context-dot-dev/blood-browser/tree/a4db8767f4ca3d30289f93843266465476030320). Its retained packages include local Android integration and Devanagari fallback changes. The [engine MIT license](native/engine/LICENSE), [upstream third-party notices](native/engine/THIRD-PARTY.md) and [notices directory](notices) cover their respective components. The upstream notice also lists components outside this subset. Blood 0.0.25 uses the [Anomaly MIT terms](notices/BLOOD-LICENSE). Unicode and ICU data, the embedded Liberation Sans subset, unmodified Noto Sans Devanagari, AV1 tables, WHATWG material and WPT samples retain their own terms and attribution. See tests/WPT-LICENSE.md. No new blanket license for Android project code is granted by this snapshot.
+
+The Unicode fallback includes Noto Sans Devanagari Regular 2.001 from Debian fonts-noto-core, unmodified file SHA-256 79a470365ccb210fa3c7d8d8ff2e005ef9d983cfd067f735a0caf7e15070ca9f, under the [SIL OFL](notices/NOTO-DEVANAGARI-OFL.txt). The generated HTML tables retain the [WHATWG license](notices/WHATWG-LICENSE.txt). See the [network test notes](docs/NETWORK.md) for WPT provenance. The upstream engine tree omits unrelated apps, tooling and upstream unit-test modules.
+
+Historical comparison helpers under tests/*.py and native/verified-header/reader-scaled-android.h refer to a legacy scaled renderer. Its binary is excluded. Leave HOST_RENDER_SO unset for the current source build. The retained path uses session.h and the separate JNI tests above.
