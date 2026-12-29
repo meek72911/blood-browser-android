@@ -329,7 +329,8 @@ public final class MainActivity extends Activity {
                 restoring=false;
                 ui.post(this::offerExternal);
                 if(profile!=profileEpoch||request!=liveRequest||privateMode()||browser!=original||
-                    !local.equals(browser.encode())||!typed.contentEquals(address.getText()))return;
+                    !local.equals(browser.encode())||!typed.contentEquals(address.getText())||
+                    remember||isFinishing()||!SessionStore.restorePending(prefs))return;
                 if(recovered==null){status.setText("Encrypted restore paused. Use Encrypted web tabs to retry.");return;}
                 revokeCache(false);remember=true;browser=recovered;activate();
             });

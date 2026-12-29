@@ -45,12 +45,22 @@ final class SessionStore {
     // the selected AtomicFile record, even when Android recovers a legacy backup.
     static final String PAUSED="encrypted-restore-paused";
     static final String REMEMBER="remember-web";
+    // One preference snapshot at each boundary. Forget removes both flags,
+    // and a successful save retires the pause marker for this attempt.
+    static boolean restorePending(SharedPreferences prefs){
+        try{
+            java.util.Map<String,?> flags=prefs.getAll();
+            return Boolean.TRUE.equals(flags.get(REMEMBER))&&Boolean.TRUE.equals(flags.get(PAUSED));
+        }catch(RuntimeException invalid){return false;}
+    }
     static BrowserState restore(SharedPreferences prefs, boolean manual, Callable<BrowserState> read) throws Exception {
         if(!prefs.getBoolean(REMEMBER,false)||(!manual&&prefs.getBoolean(PAUSED,false)))return null;
         if(!prefs.edit().putBoolean(PAUSED,true).commit())throw new IOException("Cannot guard restore");
+        if(!restorePending(prefs))return null;
         // A decoded session can be stale before UI handoff. Only the existing
         // successful save after activation (or Forget) resumes automatic reads.
-        return read.call();
+        BrowserState decoded=read.call();
+        return restorePending(prefs)?decoded:null;
     }
     private static final int MAX_RECORD=BrowserState.MAX_SNAPSHOT+28;
     static byte[] bounded(InputStream input)throws IOException{

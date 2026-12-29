@@ -4,7 +4,7 @@ from pathlib import Path
 if not __debug__:raise RuntimeError("enable assertions")
 casefile=Path(sys.argv[2])
 libpath=Path(sys.argv[1])
-assert hashlib.sha256(libpath.read_bytes()).hexdigest()=="daf7bbc7def8d3003363dd06d89756a610d2c6ef1330443fcd884fc547fad946"
+assert hashlib.sha256(libpath.read_bytes()).hexdigest()=="fd60c9917ae082ccf062064bcb913146cbd8c7408a90ff8722ca7041292e1772"
 lib=c.CDLL(str(libpath.absolute()))
 p,n,i,j,l=c.c_void_p,c.c_size_t,c.c_int32,c.c_uint32,c.c_uint64
 read=c.CFUNCTYPE(i,p,c.POINTER(l),n,p,n)

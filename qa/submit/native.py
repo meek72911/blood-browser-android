@@ -76,6 +76,8 @@ for q in (4,11,12):
     command(4)
     tap(f,-2,gen=old)
 for good,answer in [(form.replace('type="search"','type="text"'),expected),
+        (form.replace(' type="submit"',''),expected),
+        (form.replace('type="submit"','id="lookup"'),expected),
         (form.replace('name="q"','name="term" value="DO_NOT_EMIT"'),('/find','term')),
         (form.replace('/find',''),('','q')),
         (form.replace('type="submit"','id="submit_me" type="SUBMIT"'),expected),
@@ -89,7 +91,8 @@ bad=[form+form,form+'<input type="password">',form+'<button type="submit">More</
      form.replace('type="search"','type="password"'),form.replace('type="search"','type="hidden"'),
      form.replace('type="search"',''),form.replace('name="q"','name="password"'),
      form.replace('type="submit"','type="reset"'),form.replace('type="submit"','type="button"'),
-     form.replace('type="submit"',''),form.replace('Search','<em>Search</em>'),form.replace('Search',' '),
+     form.replace('type="submit"','type'),form.replace('type="submit"','type=""'),
+     form.replace('type="submit"','type="invalid"'),form.replace('Search','<em>Search</em>'),form.replace('Search',' '),
      form.replace('type="submit"','type="submit" type="reset"'),form.replace('<button','<button name="other"'),
      form.replace('<button','<button formaction="/other"'),form.replace('<button','<button formmethod="post"'),
      form.replace('<button','<button onclick="x()"'),form.replace('<button','<button form="foreign"'),
@@ -102,8 +105,34 @@ for attr in ['hidden','disabled','inert','aria-disabled="true"','aria-hidden="tr
              'style="pointer-events:none"','style="opacity:0"','style="color:transparent"',
              'style="display:none"','style="position:fixed"','style="transform:translateX(1px)"']:
     bad.append(form.replace('<button','<button '+attr))
+implicit=form.replace(' type="submit"','')
+for attr in ['form="elsewhere"','formmethod="post"','formaction="/other"','formenctype="text/plain"',
+             'name="q"','value="ignored"','disabled','onclick="x()"','command="test"','commandfor="outer"',
+             'popovertarget="thing"','id=""','aria-disabled="false"','type=" "',
+             'type="SUBMIT" type="submit"','type="" type="submit"','type type="submit"',
+             'style="pointer-events:none"','style="opacity:0"','hidden']:
+    bad.append(implicit.replace('<button','<button '+attr))
+bad.extend([implicit.replace('method="get"','method="post"'),
+            implicit.replace('type="search"','type="password"'),
+            implicit.replace('name="q"','name="secret"'),implicit+implicit,
+            implicit.replace('Search','<b>Search</b>'),implicit.replace('Search',' '),
+            implicit.replace('</form>','<button>Again</button></form>'),
+            implicit.replace('action=', 'action="/other" action=')])
 for html in bad:
     open_page(html);tap(paint())
+for scale in (4,11,12):
+    open_page(implicit,scale)
+    current=paint()
+    command(12,x=30,y=124,q=current)
+    command(6,x=30,y=124)
+    tap(current,expected)
+    tap(current,x=50,y=84)
+    next_frame=paint(40)
+    tap(current,y=84,scroll=40)
+    tap(next_frame,y=84,scroll=0)
+    tap(next_frame,expected,y=84,scroll=40)
+    command(3)
+    tap(next_frame,-2)
 command(5)
 frames_only=len(sys.argv)==3 and sys.argv[2]=='--frames'
 if frames_only:cmds=[row for row in cmds if row[0][1]!=16]

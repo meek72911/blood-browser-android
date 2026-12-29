@@ -15,7 +15,9 @@ priv fn button_owner(p:Page,at:base.NodeId,submit:bool) -> bool {
     let d:view dom.Document=p.doc
     let button:view dom.Node=d.at(at)
     if submit {
-        if !std.text.eq_ignore_ascii_case(form_attr(d,at,"type"),"submit") {return false}
+        // This branch is reached only with the unique reviewed form owner.
+        // Missing type can request review. Empty, bare and invalid types cannot.
+        if d.has_attr(at,base.atom.TYPE) && !std.text.eq_ignore_ascii_case(form_attr(d,at,"type"),"submit") {return false}
     } else if !std.text.eq_ignore_ascii_case(form_attr(d,at,"type"),"button") {return false}
     if !submit || d.has_attr(at,base.atom.ID) {
         if !button_id_ok(form_attr(d,at,"id")) || d.has_duplicate_id(button.id) ||
