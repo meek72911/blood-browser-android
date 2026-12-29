@@ -21,6 +21,8 @@ priv struct Page {
     frame_y:u32 = 0
     updates:u32 = 0
     selected_image:base.NodeId = base.NO_NODE
+    review_seq:u64 = 0
+    review_nodes:Vec<base.NodeId> = []
 }
 priv enum Prepared { Ready(Page), ParserCut, LayoutInvalid }
 

@@ -8,14 +8,15 @@ import java.util.concurrent.*;
 
 /** One isolated process, one Blood session, one accepted viewport at a time. */
 public final class RenderService extends Service {
-    static final int RENDER=1, FRAME=2, DISCARD=3, HIT=4, HIT_RESULT=5, SEARCH_FORM=6, IMAGE_REF=7, IMAGE_SET=8, TEXT_UPDATE=9, BUTTON=10;
+    static final int RENDER=1, FRAME=2, DISCARD=3, HIT=4, HIT_RESULT=5, SEARCH_FORM=6, IMAGE_REF=7, IMAGE_SET=8, TEXT_UPDATE=9, BUTTON=10, IMAGE_CANCEL=11;
+    static final String SLOT="image-slot",TICKET="image-ticket",SIZES="image-sizes";
     static final String PAINT_SEQ="paint-seq",BUTTON_ID="button-id";
     static final String ID_LENGTH="id-length",CLASS_LENGTH="class-length";
     static final String ACTION_BYTES="action-length",NAME_BYTES="name-length";
     static final String TAP_X="tap-x",TAP_Y="tap-y",HREF="href",ANCHOR_Y="anchor-y";
     static final String GEN="gen",PAGE="page",W="w",H="h",Y="y",MEM="mem",HEIGHT="height",ERR="error",HTML="html",PXW="pxw",PXH="pxh",WORK_MS="work_ms",SCALE="scale",DOC="doc",OPEN="open";
     private final ScheduledThreadPoolExecutor timeout=new ScheduledThreadPoolExecutor(1);
-    private final ArrayBlockingQueue<Request> requests=new ArrayBlockingQueue<>(2);
+    private final ArrayBlockingQueue<Request> requests=new ArrayBlockingQueue<>(4);
     private static final byte[] EMPTY=new byte[0];
     private static final Request RESET=new Request(null,new Bundle());
     private static final Request STOP=new Request(null,new Bundle());
@@ -24,7 +25,10 @@ public final class RenderService extends Service {
     private static final class Request {
         final Messenger to;
         final int gen,doc,page,w,h,q,y,pw,ph;
-        final boolean open,hit,form,image,imageSet,textUpdate,button;
+        final boolean open,hit,form,image,imageSet,textUpdate,button,cancelImage;
+        final int slot;
+        long ticket;
+        int[] lengths;
         long paintSeq;
         final int idLen,classLen;
         int actionBytes=-1,nameBytes=-1;
@@ -34,6 +38,7 @@ public final class RenderService extends Service {
         ScheduledFuture<?> deadline;
         Request(Messenger target,Bundle b) {this(target,b,RENDER);}
         Request(Messenger target,Bundle b,int command) {
+            slot=b.getInt(SLOT,0);ticket=b.getLong(TICKET,0);cancelImage=command==IMAGE_CANCEL;
             button=command==BUTTON;paintSeq=b.getLong(PAINT_SEQ,0);
             textUpdate=command==TEXT_UPDATE;
             idLen=b.getInt(ID_LENGTH,-1);classLen=b.getInt(CLASS_LENGTH,-1);
@@ -48,6 +53,7 @@ public final class RenderService extends Service {
             if(doc<=0||gen<=0||page<0||page>Pages.URLS.length||w<1||w>1080||h<1||h>1920||
                     q<4||q>16||y<0||y>16384||(long)pw*ph>ViewportPlan.MAX_PIXELS)return false;
             if(button?paintSeq<=0:paintSeq!=0)return false;
+            if(imageSet?(slot<1||slot>4||ticket<=0):(slot!=0||ticket!=0))return false;
             if(textUpdate)return !open&&page==Pages.URLS.length&&tapX==-1&&tapY==-1&&html!=null&&
                 idLen>=1&&idLen<=64&&classLen>=0&&classLen<=64&&html.length>=idLen+classLen&&
                 html.length<=idLen+classLen+2048;
@@ -66,6 +72,7 @@ public final class RenderService extends Service {
             Bundle b=new Bundle();b.putInt(GEN,gen);
             if(href!=null)b.putByteArray(button?BUTTON_ID:HREF,href);
             if(button)b.putLong(PAINT_SEQ,paintSeq);
+            if(image&&href!=null){b.putIntArray(SIZES,lengths);b.putLong(TICKET,ticket);}
             if(anchorY>=0)b.putInt(ANCHOR_Y,anchorY);
             if(form){b.putInt(ACTION_BYTES,actionBytes);b.putInt(NAME_BYTES,nameBytes);}
             Message m=Message.obtain(null,HIT_RESULT);m.setData(b);
@@ -90,6 +97,15 @@ public final class RenderService extends Service {
         @Override public void handleMessage(Message m){
             if(m.what==DISCARD&&!stopping){
                 if(!requests.contains(RESET)&&!requests.offer(RESET))terminate();
+                return;
+            }
+            // Cancel uses the same ordered worker as OPEN and PAINT. It never
+            // claims the foreground request slot or consumes a frame callback.
+            if(m.what==IMAGE_CANCEL){
+                if(stopping||m.replyTo==null)return;
+                Request cancel=new Request(m.replyTo,m.getData(),m.what);
+                if(cancel.doc>0&&cancel.ticket>0&&cancel.slot==0&&cancel.html==null&&!cancel.open&&
+                        requests.remainingCapacity()>2)requests.offer(cancel);
                 return;
             }
             if((m.what!=RENDER&&m.what!=HIT&&m.what!=SEARCH_FORM&&m.what!=IMAGE_REF&&m.what!=IMAGE_SET&&m.what!=TEXT_UPDATE&&m.what!=BUTTON)||m.replyTo==null||stopping)return;
@@ -119,6 +135,14 @@ public final class RenderService extends Service {
                     fields[0]=1;fields[1]=4;fields[2]=++generation;fields[3]=++sequence;
                     return EMPTY;
                 }
+                if(current.cancelImage){
+                    if(active==null||current.doc!=active.doc||!current.to.equals(active.to)){
+                        current=null;continue;
+                    }
+                    fields[0]=1;fields[1]=14;fields[2]=generation;fields[3]=++sequence;
+                    fields[6]=current.ticket;
+                    return EMPTY;
+                }
                 begin=SystemClock.elapsedRealtime();
                 opening=current.open;
                 if(current.hit){
@@ -127,7 +151,7 @@ public final class RenderService extends Service {
                         continue;
                     }
                     active.lastAccepted=current.gen;
-                    fields[0]=1;fields[1]=current.button?12:current.image?9:current.form?8:6;fields[2]=generation;fields[3]=++sequence;
+                    fields[0]=1;fields[1]=current.button?12:current.image?13:current.form?8:6;fields[2]=generation;fields[3]=++sequence;
                     if(current.image||current.form)return EMPTY;
                     if(current.button)fields[6]=current.paintSeq;
                     fields[4]=current.tapX;fields[5]=current.tapY;fields[7]=current.y;
@@ -143,7 +167,8 @@ public final class RenderService extends Service {
             if((current.imageSet||current.textUpdate)&&current.html!=null){
                 installing=true;
                 byte[] data=current.html;current.html=null;
-                fields[0]=1;fields[1]=current.textUpdate?11:10;fields[2]=generation;fields[3]=++sequence;
+                fields[0]=1;fields[1]=current.textUpdate?11:14;
+                if(current.imageSet){fields[4]=current.slot;fields[6]=current.ticket;}fields[2]=generation;fields[3]=++sequence;
                 if(current.textUpdate){fields[4]=current.idLen;fields[5]=current.classLen;}
                 fields[8]=data.length;
                 return data;
@@ -188,6 +213,10 @@ public final class RenderService extends Service {
         }
         @Override void complete(long doc,long seq,int rc,int[] meta)throws Exception{
             if(doc!=generation||seq!=sequence)throw new IllegalStateException("Invalid reply");
+            if(current.cancelImage){
+                if(rc!=0&&rc!=-2&&rc!=-1)throw new IllegalStateException("Bad image cancellation");
+                current=null;return;
+            }
             if(current==RESET){
                 if(rc!=0)throw new IllegalStateException("Reset rejected");
                 current=null;
@@ -196,7 +225,19 @@ public final class RenderService extends Service {
             if(current.hit){
                 if(rc<=0&&hrefBuffer==null){finishHit(null);return;}
                 if(rc<=0||rc>2048||hrefBuffer==null||rc!=hrefBuffer.capacity()||meta==null||meta.length!=4||
-                        (meta[2]|meta[3])!=0)throw new IllegalStateException("Unsafe lookup reply");
+                        (!current.image&&(meta[2]|meta[3])!=0))throw new IllegalStateException("Unsafe lookup reply");
+                if(current.image){
+                    int remaining=rc;boolean end=false;
+                    for(int length:meta){
+                        if(length==0)end=true;
+                        else if(end||length<0||length>remaining)throw new IllegalStateException("Invalid image sizes");
+                        remaining-=length;
+                    }
+                    if(remaining!=0||seq<=0)throw new IllegalStateException("Invalid image reply");
+                    current.lengths=meta.clone();current.ticket=seq;
+                    byte[] payload=new byte[rc];hrefBuffer.get(payload);finishHit(payload);
+                    return;
+                }
                 if(current.form){
                     if(meta[0]<0||meta[0]>=rc||meta[1]!=rc-meta[0])throw new IllegalStateException("Invalid form reply");
                     current.actionBytes=meta[0];current.nameBytes=meta[1];

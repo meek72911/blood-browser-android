@@ -1,6 +1,6 @@
 # Blood Browser for Android
 
-This is an experimental ARM64 browser for small, public static documents. It is a source snapshot of Android 0.9.1. **Do not use it for accounts, secrets or everyday browsing.** It has no page JavaScript, general form support, general remote subresource loader, cookies, durable HTTP cache, media playback, background download manager or third-party extensions. Public Android browsing and device frame pacing have yet to be verified.
+This is an experimental ARM64 browser for small, public static documents. It is a source snapshot of Android 0.9.2. **Do not use it for accounts, secrets or everyday browsing.** It has no page JavaScript, general form support, general remote subresource loader, cookies, durable HTTP cache, media playback, background download manager or third-party extensions. Public Android browsing and device frame pacing have yet to be verified.
 
 The isolated rendering service uses Blood for HTML, CSS, layout, font shaping, retained scene painting, text-link detection, section targets, simple search discovery and one restricted inline or manually requested PNG per document. Android Java handles the Activity, tabs, prompts, public HTTPS policy, platform TLS, optional encrypted sessions and bitmap presentation. A small C bridge carries bounded commands over JNI. There is no WebView or remote image service.
 
@@ -61,3 +61,9 @@ The renderer is derived from the [Context.dev Blood Browser engine](https://gith
 The Unicode fallback includes Noto Sans Devanagari Regular 2.001 from Debian fonts-noto-core, unmodified file SHA-256 79a470365ccb210fa3c7d8d8ff2e005ef9d983cfd067f735a0caf7e15070ca9f, under the [SIL OFL](notices/NOTO-DEVANAGARI-OFL.txt). The generated HTML tables retain the [WHATWG license](notices/WHATWG-LICENSE.txt). See the [network test notes](docs/NETWORK.md) for WPT provenance. The upstream engine tree omits unrelated apps, tooling and upstream unit-test modules.
 
 Historical comparison helpers under tests/*.py and native/verified-header/reader-scaled-android.h refer to a legacy scaled renderer. Its binary is excluded. Leave HOST_RENDER_SO unset for the current source build. The retained path uses session.h and the separate JNI tests above.
+
+## Image selection in 0.9.2
+
+The retained renderer can return up to four fixed-size image references for review. The Android browser process filters candidates by their declaration, origin and privacy settings. When more than one qualifies, select one, review its full URL, then choose **Load image** or **Cancel**. Only one small PNG can be inserted. The transfer is limited to 12 KiB. A foreign first entry no longer prevents selection of a later eligible one. A page can still be rejected in full. See [review protocol and tests](docs/IMAGE-CHOICE.md).
+
+Hit testing also handles a narrow class of nonpainting overlays that cannot intercept touches. General stacking, transforms, dynamic style and JavaScript remain unsupported. The Android libraries were cross-compiled. Host tests use Linux JNI. No performance claim is made for a physical screen.

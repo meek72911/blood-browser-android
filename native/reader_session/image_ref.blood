@@ -75,37 +75,38 @@ priv fn image_candidate(p:Page,node:base.NodeId) -> bool {
     true
 }
 
-priv fn discover_image(p:Page) -> base.NodeId {
-    if p.resource_blocked || !p.images.items.is_empty() {return base.NO_NODE}
+priv fn discover_images(p:Page,limit:u64,mut found:Vec<base.NodeId>) -> bool {
+    if p.resource_blocked || !p.images.items.is_empty() {return false}
     let d:view dom.Document=p.doc
     let n=d.next_in(d.root,d.root)
-    let found=base.NO_NODE
     while n.is_some() {
         let el:view dom.Node=d.at(n)
         if el.kind is .Element {
             if el.name==base.atom.BASE || el.name==base.atom.PICTURE || el.name==base.atom.SOURCE ||
-               d.has_attr(n,base.atom.HTTP_EQUIV) || d.has_attr(n,base.atom.SRCSET) {return base.NO_NODE}
+               d.has_attr(n,base.atom.HTTP_EQUIV) || d.has_attr(n,base.atom.SRCSET) {return false}
             if el.name==base.atom.IMG {
-                if !(el.ns is .Html) || data_ref(form_attr(d,n,"src")) {return base.NO_NODE}
+                if !(el.ns is .Html) || data_ref(form_attr(d,n,"src")) {return false}
                 for attr in el.attrs {
                     let key=d.atoms.text(attr.name)
                     if key=="sizes" || key=="href" || key=="xlink:href" || key=="srcset" ||
                        key=="data-src" || key=="data-srcset" || key=="usemap" || key=="ismap" ||
                        key=="lowsrc" || key=="longdesc" || key=="crossorigin" ||
-                       key=="referrerpolicy" || key=="attributionsrc" {return base.NO_NODE}
+                       key=="referrerpolicy" || key=="attributionsrc" {return false}
                 }
-                if found.is_none() && d.attr(n,base.atom.SRC) is .Some(value) &&
-                   source_literal(value) && image_candidate(p,n) {found=n}
+                if found.len()<limit && d.attr(n,base.atom.SRC) is .Some(value) &&
+                   source_literal(value) && image_candidate(p,n) {found.push(n)}
             }
         }
         n=d.next_in(n,d.root)
     }
-    found
+    true
 }
 
 priv fn image_reference(mut p:Page,mut out:[u8]) -> i32 {
-    let found=discover_image(p)
-    if found.is_none() {return 0}
+    if p.review_seq!=0 {return 0}
+    let nodes:Vec<base.NodeId> = []
+    if !discover_images(p,1,mut nodes) || nodes.is_empty() {return 0}
+    let found=nodes[0]
     let .Some(src)=p.doc.attr(found,base.atom.SRC) else {return 0}
     if src.len()>out.len() {return -1}
     for i in 0..src.len() {out[i]=src.byte(i)}
@@ -150,6 +151,76 @@ pub fn Session.insert_image(mut s:Session,generation:u64,bytes:[u8]) -> i32 {
         .None => -2
         .Some(p) => {
             let result=insert_picture(mut p,bytes)
+            s.page=.Some(move p)
+            result
+        }
+    }
+}
+
+// The native owner retains node identities, never request URLs or transport handles.
+// The host must independently validate every slot before presenting it for consent.
+priv fn list_images(mut p:Page,seq:u64,mut out:[u8],mut sizes:[u32]) -> i32 {
+    p.review_seq=0
+    p.review_nodes.clear()
+    p.selected_image=base.NO_NODE
+    for i in 0..4 {sizes[i]=0}
+    let nodes:Vec<base.NodeId> = []
+    if !discover_images(p,4,mut nodes) {return 0}
+    let offset=0u64
+    for i in 0..nodes.len() {
+        let .Some(src)=p.doc.attr(nodes[i],base.atom.SRC) else {return -1}
+        if src.len()>2048-offset {break}
+        for j in 0..src.len() {out[offset+j]=src.byte(j)}
+        sizes[i]=src.len().to_u32()
+        offset+=src.len()
+    }
+    if offset==0 {return 0}
+    for i in 0..nodes.len() {
+        if sizes[i]==0 {break}
+        p.review_nodes.push(nodes[i])
+    }
+    p.review_seq=seq
+    offset.to_i32()
+}
+
+pub fn Session.image_list(mut s:Session,generation:u64,seq:u64,mut out:[u8],mut sizes:[u32]) -> i32 {
+    if generation==0 || generation!=s.active {return -2}
+    if seq==0 || out.len()<2048 || sizes.len()<4 {return -1}
+    let owned=std.mem.replace(mut s.page,Option<Page>.None)
+    match move owned {
+        .None => -2
+        .Some(p) => {
+            let result=list_images(mut p,seq,mut out,mut sizes)
+            s.page=.Some(move p)
+            result
+        }
+    }
+}
+
+priv fn finish_review(mut p:Page,ticket:u64,slot:u32,bytes:[u8]) -> i32 {
+    if ticket==0 || p.review_seq!=ticket {return -2}
+    if slot.to_u64()>p.review_nodes.len() {return -1}
+    // Consume the ticket even if a submitted PNG fails the decoder.
+    p.review_seq=0
+    if slot==0 {
+        p.review_nodes.clear()
+        return 0
+    }
+    p.selected_image=p.review_nodes[slot-1]
+    p.review_nodes.clear()
+    let result=insert_picture(mut p,bytes)
+    p.selected_image=base.NO_NODE
+    result
+}
+
+pub fn Session.review_image(mut s:Session,generation:u64,ticket:u64,slot:u32,bytes:[u8]) -> i32 {
+    if generation==0 || generation!=s.active {return -2}
+    if slot>4 || bytes.len()>12288 || (slot==0)!=(bytes.len()==0) {return -1}
+    let owned=std.mem.replace(mut s.page,Option<Page>.None)
+    match move owned {
+        .None => -2
+        .Some(p) => {
+            let result=finish_review(mut p,ticket,slot,bytes)
             s.page=.Some(move p)
             result
         }

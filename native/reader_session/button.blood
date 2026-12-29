@@ -47,6 +47,7 @@ priv fn button_at(p:Page,x:f32,y:f32,scroll:f32,mut out:[u8]) -> i32 {
         if b.kind is .Viewport {continue}
         if b.style>=p.styles.pool.len() || !(b.pseudo is .None) || b.scroll_x!=0.0 || b.scroll_y!=0.0 {return 0}
         let st:view css.ComputedStyle=p.styles.pool[b.style]
+        if st.position is .Absolute && passive_overlay(p,i.to_u32()) {continue}
         // Outlines can cover the point from an unrelated box outside its geometry.
         if !(st.outline.style is .None | .Hidden) && st.outline.width>0.0 {return 0}
         if !st.transform.is_empty() || st.perspective || st.column_count>0 || !(st.column_width is .Auto) ||
@@ -81,7 +82,7 @@ priv fn button_at(p:Page,x:f32,y:f32,scroll:f32,mut out:[u8]) -> i32 {
     for i in 0..t.boxes.len() {
         let b:view layout.LBox=t.boxes[i]
         let r=t.page_rect(i.to_u32())
-        if !path[i] && b.node!=child && !r.intersect(bounds).is_empty() {return 0}
+        if !path[i] && b.node!=child && !r.intersect(bounds).is_empty() && !passive_overlay(p,i.to_u32()) {return 0}
         for l in b.lines_from..b.lines_to {
             let line=t.lines[l]
             for f in line.from..line.to {

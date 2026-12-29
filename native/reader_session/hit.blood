@@ -57,7 +57,7 @@ priv fn text_link(p:Page,x:f32,y:f32,mut out:[u8]) -> i32 {
         if !st.transform.is_empty() || st.perspective || st.column_count>0 ||
             !(st.column_width is .Auto) || !st.filters.is_empty() {return 0}
         let r=t.page_rect(i.to_u32())
-        if r.contains(x,y) {covers[i]=true}
+        if r.contains(x,y) && !passive_overlay(p,i.to_u32()) {covers[i]=true}
         let dx=x-r.x+box.scroll_x
         let dy=y-r.y+box.scroll_y
         for l in box.lines_from..box.lines_to {

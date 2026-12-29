@@ -35,6 +35,7 @@ public final class MainActivity extends Activity {
     private PageCache pageCache;
     private android.app.AlertDialog searchDialog;
     private void closeSearch(){
+        if(imageReview!=null)imageReview.abandon();
         android.app.AlertDialog d=searchDialog;
         searchDialog=null;
         if(d!=null)d.dismiss();
@@ -129,7 +130,7 @@ public final class MainActivity extends Activity {
     private final Runnable watchdog=()->{waiting=false;pending=0;remote=null;status.setText("Renderer timed out. Reload to reconnect.");if(bound){unbindService(this.connection);bound=false;}};
     private final ServiceConnection connection=new ServiceConnection(){
         public void onServiceConnected(ComponentName name,IBinder service){if(closed)return;if(service==null){onNullBinding(name);return;}ui.removeCallbacks(watchdog);remote=new Messenger(service);waiting=false;requestIfNeeded(true,0);}
-        public void onServiceDisconnected(ComponentName name){buttonListener=null;remote=null;waiting=false;pending=0;ui.removeCallbacks(watchdog);status.setText("Renderer stopped. Reload to reconnect.");if(bound){unbindService(this);bound=false;}}
+        public void onServiceDisconnected(ComponentName name){closeSearch();if(loadingImage){cancelFetch();updateChrome();}buttonListener=null;remote=null;waiting=false;pending=0;ui.removeCallbacks(watchdog);status.setText("Renderer stopped. Reload to reconnect.");if(bound){unbindService(this);bound=false;}}
         public void onBindingDied(ComponentName name){onServiceDisconnected(name);}
         public void onNullBinding(ComponentName name){onServiceDisconnected(name);status.setText("Renderer failed to bind. Reload.");}
     };
@@ -343,6 +344,7 @@ public final class MainActivity extends Activity {
         dismissValidation();
         if(validationLive!=null){validationLive.set(false);validationLive=null;}
         if(runningValidation!=null){runningValidation.close();runningValidation=null;}
+        if(activeImage!=null){cancelReview(imageOwner,(int)activeImage.generation,activeImage.ticket);activeImage=null;imageOwner=null;}
         buttonListener=null;loadingImage=false;protectRequest=false;liveRequest++;if(fetchTimeout!=null){ui.removeCallbacks(fetchTimeout);fetchTimeout=null;}if(liveCancel!=null){liveCancel.cancel();liveCancel=null;}if(fetchJob!=null){fetchJob.cancel(true);fetchJob=null;}fetcher.getQueue().clear();}
     private String routeTitle(int id){return id==BrowserState.LIVE?"example.com":Pages.TITLES[id];}
     private String entryTitle(BrowserState.Entry e){return e.route==BrowserState.LIVE?RouteGate.label(e.url):Pages.TITLES[e.route];}
@@ -631,6 +633,7 @@ public final class MainActivity extends Activity {
             return;
         }
         ViewportPlan p=frame.plan;
+        if(imageReview!=null)closeSearch();
         requestedForm=form;requestedImage=image;
         requestedButton=!form&&!image&&buttonListener!=null;
         requestedPaint=frame.sequence;
@@ -668,7 +671,7 @@ public final class MainActivity extends Activity {
                         if(name.matches("[A-Za-z_][A-Za-z0-9_-]{0,63}"))listener.accept(name);
                     }
                 }else if(requestedImage){
-                    reviewImage(version,token,navigation,raw);
+                    reviewImage(version,token,navigation,raw,data.getIntArray(RenderService.SIZES),data.getLong(RenderService.TICKET,0));
                 }else if(requestedForm){
                     try{
                         SearchForm form=SearchForm.inspect(base,raw,data.getInt(RenderService.ACTION_BYTES,-1),
@@ -702,7 +705,7 @@ public final class MainActivity extends Activity {
                         }
                     });
                 }
-            }
+            }else if(requestedImage)cancelReview(remote,version,data.getLong(RenderService.TICKET,0));
         }catch(RuntimeException invalid){waiting=false;ui.removeCallbacks(watchdog);}
         if(!waiting)requestIfNeeded(true,scrollDirection);
     }
@@ -712,35 +715,97 @@ public final class MainActivity extends Activity {
                 liveHtml!=null&&liveHtml==entry.html&&liveUrl!=null&&liveUrl.equals(entry.url)&&
                 remote!=null&&remote==lastRenderer;
     }
-    private void reviewImage(int version,int token,int navigation,byte[] raw){
-        if(!imagePage()||!formCurrent(version,token,navigation))return;
-        final RouteGate.Approved target;
-        try{
-            target=ImageRequest.approve(liveUrl,raw);
-            if(!ImageRequest.declared(liveHtml,raw)||
-                TrackerBlocker.blocks(filterState(),target.url))throw new java.io.IOException();
-        }catch(java.io.IOException denied){
+    private ImageReview imageReview;
+    private ImageChoices activeImage;
+    private Messenger imageOwner;
+    private void cancelReview(Messenger owner,int version,long ticket){
+        if(owner==null||owner!=remote||ticket<=0||version<=0)return;
+        Bundle b=new Bundle();b.putInt(RenderService.DOC,version);b.putLong(RenderService.TICKET,ticket);
+        Message m=Message.obtain(null,RenderService.IMAGE_CANCEL);m.setData(b);m.replyTo=receiver;
+        try{owner.send(m);}catch(RemoteException ignored){}
+    }
+    private final class ImageReview {
+        final int version,token,navigation;
+        final long ticket;
+        final Messenger owner=remote;
+        final byte[] document=liveHtml;
+        final String url=liveUrl;
+        final int filter=filterState();
+        ImageReview(int version,int token,int navigation,long ticket){
+            this.version=version;this.token=token;this.navigation=navigation;this.ticket=ticket;
+        }
+        boolean current(){
+            return imageReview==this&&formCurrent(version,token,navigation)&&imagePage()&&remote==owner&&
+                document==liveHtml&&filter==filterState();
+        }
+        void abandon(){
+            if(imageReview!=this)return;
+            imageReview=null;cancelReview(owner,version,ticket);
+        }
+        void display(android.app.AlertDialog d){
+            d.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+            searchDialog=d;
+            d.setOnDismissListener(ignored->{if(searchDialog==d){searchDialog=null;abandon();}});
+            d.show();
+        }
+        void offer(java.util.List<ImageChoices> choices){
+            if(!current()){abandon();return;}
+            if(choices.isEmpty()){
+                abandon();status.setText("No supported same-site image on this page.");return;
+            }
+            if(choices.size()==1){confirm(choices.get(0));return;}
+            String[] labels=new String[choices.size()];
+            for(int i=0;i<labels.length;i++)labels[i]=choices.get(i).target.url.toASCIIString();
+            android.app.AlertDialog picker=dialog().setTitle("Choose one image to review")
+                .setItems(labels,(d,i)->{
+                    if(searchDialog!=d||!searchDialog.isShowing()||!current()||i<0||i>=choices.size())return;
+                    searchDialog=null;confirm(choices.get(i));
+                }).setNegativeButton("Cancel",null).create();
+            display(picker);
+            ListView list=picker.getListView();
+            list.setTextDirection(View.TEXT_DIRECTION_LTR);list.setFilterTouchesWhenObscured(true);
+            if(Build.VERSION.SDK_INT>=29)list.setOnTouchListener((v,e)->
+                (e.getFlags()&MotionEvent.FLAG_WINDOW_IS_PARTIALLY_OBSCURED)!=0);
+        }
+        void confirm(ImageChoices choice){
+            android.app.AlertDialog confirm=dialog().setTitle("Load one PNG from this site?")
+                .setMessage(choice.target.url.toASCIIString())
+                .setPositiveButton("Load image",(d,i)->{
+                    if(searchDialog!=d||!searchDialog.isShowing()||!current()||choice.ticket!=ticket||
+                            choice.generation!=version||TrackerBlocker.blocks(filterState(),choice.target.url))return;
+                    imageReview=null;closeSearch();
+                    loadImage(choice,version,owner);
+                }).setNegativeButton("Cancel",null).create();
+            display(confirm);protectChoice(confirm.getButton(-1));
+            TextView text=confirm.findViewById(android.R.id.message);
+            if(text!=null)text.setTextDirection(View.TEXT_DIRECTION_LTR);
+        }
+    }
+    private void reviewImage(int version,int token,int navigation,byte[] raw,int[] sizes,long ticket){
+        if(!imagePage()||!formCurrent(version,token,navigation)){
+            cancelReview(remote,version,ticket);return;
+        }
+        closeSearch();
+        if(raw==null||raw.length<1||raw.length>2048||sizes==null||sizes.length!=4||ticket<=0){
+            cancelReview(remote,version,ticket);
             status.setText("No supported same-site image on this page.");return;
         }
-        final Messenger owner=remote;
-        closeSearch();
-        android.app.AlertDialog confirm=dialog().setTitle("Load one PNG from this site?")
-            .setMessage(target.url.toASCIIString())
-            .setPositiveButton("Load image",(d,i)->{
-                if(searchDialog!=d||!searchDialog.isShowing())return;
-                closeSearch();
-                if(formCurrent(version,token,navigation)&&imagePage()&&remote==owner&&
-                        !TrackerBlocker.blocks(filterState(),target.url))loadImage(target,version,owner);
-            }).setNegativeButton("Cancel",null).create();
-        confirm.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
-        searchDialog=confirm;
-        confirm.setOnDismissListener(d->{if(searchDialog==d)searchDialog=null;});
-        confirm.show();protectChoice(confirm.getButton(-1));
-        TextView text=confirm.findViewById(android.R.id.message);
-        if(text!=null)text.setTextDirection(View.TEXT_DIRECTION_LTR);
+        ImageReview review=new ImageReview(version,token,navigation,ticket);
+        imageReview=review;
+        // Never scan four declarations in a full document on the UI thread.
+        byte[] packed=raw.clone();int[] lengths=sizes.clone();
+        try{
+            decoder.execute(()->{
+                java.util.List<ImageChoices> offered=ImageChoices.review(review.url,review.document,true,
+                    review.filter,version,ticket,packed,lengths);
+                ui.post(()->review.offer(offered));
+            });
+        }catch(RejectedExecutionException closing){review.abandon();}
     }
-    private void loadImage(RouteGate.Approved target,int version,Messenger owner){
+    private void loadImage(ImageChoices choice,int version,Messenger owner){
         cancelFetch();loadingImage=true;
+        activeImage=choice;imageOwner=owner;
+        RouteGate.Approved target=choice.target;
         final int gen=liveRequest;
         final SecureHttps.Cancellation cancel=new SecureHttps.Cancellation();liveCancel=cancel;
         updateChrome();status.setText("Loading PNG from "+target.origin+"…");
@@ -755,13 +820,15 @@ public final class MainActivity extends Activity {
     }
     private void commitImage(int gen,int version,Messenger owner,byte[] png){
         if(closed||!loadingImage||gen!=liveRequest)return;
-        cancelFetch();updateChrome();
-        if(!resumed||isFinishing()||version!=epoch||remote!=owner||!imagePage())return;
-        if(png==null||png.length==0||png.length>12288||waiting||decodeOutstanding||frame==null||
-                frame.epoch!=epoch||desired!=visibleY||visibleY!=frame.start){
-            status.setText("Image unavailable. Page retained.");return;
+        ImageChoices choice=activeImage;
+        if(choice==null||owner!=imageOwner||version!=choice.generation||!resumed||isFinishing()||
+                version!=epoch||remote!=owner||!imagePage()||TrackerBlocker.blocks(filterState(),choice.target.url)||
+                png==null||png.length==0||png.length>12288||waiting||decodeOutstanding||frame==null||
+                frame.epoch!=epoch||desired!=visibleY||visibleY!=frame.start||plan==null){
+            cancelFetch();updateChrome();status.setText("Image unavailable. Page retained.");return;
         }
-        requestIfNeeded(true,scrollDirection,png);
+        activeImage=null;imageOwner=null;cancelFetch();updateChrome();
+        requestViewport(scrollDirection,png,0,0,choice);
     }
     private boolean formCurrent(int version,int token,int navigation){
         return resumed&&incoming==null&&externalDialog==null&&linkCurrent(version,token,navigation);
@@ -1146,7 +1213,7 @@ public final class MainActivity extends Activity {
     private void scheduleLatest(){if(renderPosted){coalesced++;return;}renderPosted=true;viewport.postOnAnimation(renderTick);}
     private void clearFrame(){
         dismissValidation();
-        if(runningValidation!=null){cancelFetch();updateChrome();}
+        if(runningValidation!=null||loadingImage){cancelFetch();updateChrome();}
         buttonListener=null;
         closeSearch();inPage.clear();
         if(back!=null&&!closed)updateNavigation();
@@ -1169,10 +1236,7 @@ public final class MainActivity extends Activity {
         cache[cacheCount++]=newFrame;frame=newFrame;rebuildCoverage();
     }
     private int nextStart(int direction){return coverage.request(desired,direction,canStitch());}
-    private void requestIfNeeded(boolean force,int direction){requestIfNeeded(force,direction,null);}
-    private void requestIfNeeded(boolean force,int direction,byte[] png){
-        requestViewport(direction,png,0,0);
-    }
+    private void requestIfNeeded(boolean force,int direction){requestViewport(direction,null,0,0,null);}
     // Internal adapter seam for a document-bound runtime. No JS engine or external message entry here.
     private boolean applyText(int version,Messenger owner,byte[] source,String id,String token,String text){
         if(version!=epoch||owner==null||remote!=owner||lastRenderer!=owner||isLocal()||source==null||
@@ -1184,10 +1248,10 @@ public final class MainActivity extends Activity {
         if(bytes.length>id.length()+token.length()+2048||
                 !(id+token+text).equals(new String(bytes,java.nio.charset.StandardCharsets.UTF_8)))return false;
         tapToken++;closeSearch();
-        requestViewport(scrollDirection,bytes,id.length(),token.length());
+        requestViewport(scrollDirection,bytes,id.length(),token.length(),null);
         return waiting;
     }
-    private void requestViewport(int direction,byte[] payload,int idLength,int classLength){
+    private void requestViewport(int direction,byte[] payload,int idLength,int classLength,ImageChoices image){
         if(closed||remote==null||plan==null||decodeOutstanding)return;
         int start=payload==null?nextStart(direction):visibleY;
         if(start<0)return;
@@ -1200,8 +1264,10 @@ public final class MainActivity extends Activity {
         int command=RenderService.RENDER;
         if(payload!=null){
             replacementFrame=req;b.putByteArray(RenderService.HTML,payload);
-            command=RenderService.IMAGE_SET;
-            if(idLength>0){
+            if(image!=null){
+                command=RenderService.IMAGE_SET;
+                b.putLong(RenderService.TICKET,image.ticket);b.putInt(RenderService.SLOT,image.slot);
+            }else{
                 command=RenderService.TEXT_UPDATE;layoutFrame=req;
                 b.putInt(RenderService.ID_LENGTH,idLength);b.putInt(RenderService.CLASS_LENGTH,classLength);
             }

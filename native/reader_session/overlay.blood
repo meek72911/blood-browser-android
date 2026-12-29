@@ -1,0 +1,40 @@
+namespace reader_session
+
+// Never skip a target or an ancestor. Only a childless, out-of-flow HTML div
+// directly under body can qualify. An invisible overlay with ordinary pointer
+// events (including opacity:0) still intercepts input.
+priv fn passive_overlay(p:Page,i:u32) -> bool {
+    let b:view layout.LBox=p.tree.boxes[i]
+    if !(b.kind is .Block) || !(b.pseudo is .None) || b.node.is_none() ||
+        b.first!=layout.NONE || b.lines_from!=b.lines_to || b.style>=p.styles.pool.len() ||
+        b.style>=p.styles.resolved.len() || b.node.ix>=p.tree.of_node.len() ||
+        p.tree.of_node[b.node.ix]!=i {return false}
+    let st:view css.ComputedStyle=p.styles.pool[b.style]
+    if !(st.position is .Absolute) || st.text>=p.styles.texts.len() {return false}
+    let ts:view css.TextStyle=p.styles.texts[st.text]
+    if !(ts.visibility is .Hidden) && (ts.pointer_events || !(ts.visibility is .Visible) ||
+        (st.opacity!=0.0 && st.background.a!=0)) {return false}
+    let d:view dom.Document=p.doc
+    if !d.is_element(b.node,base.atom.DIV) || d.at(b.node).kids!=0 {return false}
+    let parent=d.at(b.node).parent
+    if parent.is_none() || !d.is_element(parent,base.atom.BODY) || p.styles.motion!=0 {return false}
+    if !st.transform.is_empty() || st.perspective || st.column_count>0 || !(st.column_width is .Auto) ||
+        !st.filters.is_empty() || !st.backdrop_filters.is_empty() || !st.box_shadows.is_empty() ||
+        !st.mask_layers.is_empty() || !st.clip_path.is_empty() || st.blend!=0 || st.isolate ||
+        st.contain!=0 || st.content_visibility_auto || st.content_visibility_hidden ||
+        !(st.overflow_x is .Visible) || !(st.overflow_y is .Visible) || !st.content.is_empty() ||
+        !(st.outline.style is .None | .Hidden) {return false}
+    for edge in st.border {if !(edge.style is .None | .Hidden) {return false}}
+    for layer in st.bg_layers {if !(layer.image is .None) {return false}}
+    // Paint lowers some properties from the resolved values late. Do not
+    // rely solely on typed ComputedStyle fields to exclude visual effects.
+    for key in css.render_local_keys(p.styles,b.style) {
+        if key is css.prop.TRANSFORM | css.prop.TRANSLATE | css.prop.ROTATE | css.prop.SCALE |
+           css.prop.BACKDROP_FILTER | css.prop.FILTER | css.prop.MASK_IMAGE | css.prop.BOX_SHADOW |
+           css.prop.MIX_BLEND_MODE | css.prop.OUTLINE_STYLE | css.prop.BORDER_IMAGE_SOURCE |
+           css.prop.BACKGROUND_IMAGE {
+            if !(css.render_local_value(p.styles,b.style,key) is .Some(.Kw(css.kw.NONE))) {return false}
+        }
+    }
+    true
+}

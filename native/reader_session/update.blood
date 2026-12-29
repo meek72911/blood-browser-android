@@ -56,7 +56,7 @@ priv fn has_token(d:dom.Document,n:base.NodeId,token:str) -> bool {
 }
 
 priv fn change_panel(mut p:Page,w:f32,h:f32,key:str,token:str,value:str) -> i32 {
-    if p.update_blocked || p.updates>=32 || p.selected_image.is_some() || !p.images.items.is_empty() {return -1}
+    if p.update_blocked || p.updates>=32 || p.selected_image.is_some() || p.review_seq!=0 || !p.images.items.is_empty() {return -1}
     let n=update_target(p.doc,key)
     if n.is_none() {return -1}
     let child=p.doc.at(n).first
