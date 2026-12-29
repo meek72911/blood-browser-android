@@ -9,6 +9,7 @@ import java.util.concurrent.*;
 /** One isolated process, one Blood session, one accepted viewport at a time. */
 public final class RenderService extends Service {
     static final int RENDER=1, FRAME=2, DISCARD=3, HIT=4, HIT_RESULT=5, SEARCH_FORM=6, IMAGE_REF=7, IMAGE_SET=8, TEXT_UPDATE=9, BUTTON=10, IMAGE_CANCEL=11;
+    static final String LOCAL_EVENT="local-event",NODES="nodes";
     static final String TRY_SUBMIT="try-submit",SUBMIT_RESULT="submit-result";
     static final String RETAINED="retained-seq";
     static final String SLOT="image-slot",TICKET="image-ticket",SIZES="image-sizes";
@@ -30,7 +31,8 @@ public final class RenderService extends Service {
         final boolean open,hit,form,image,imageSet,textUpdate,button,cancelImage;
         final int slot;
         final boolean trySubmit;
-        boolean submitHit;
+        final boolean local;
+        boolean submitHit,snapshot;
         long ticket;
         int[] lengths;
         long paintSeq,retainedSeq;
@@ -42,6 +44,7 @@ public final class RenderService extends Service {
         ScheduledFuture<?> deadline;
         Request(Messenger target,Bundle b) {this(target,b,RENDER);}
         Request(Messenger target,Bundle b,int command) {
+            local=b.getBoolean(LOCAL_EVENT,false);
             trySubmit=command==HIT&&b.getBoolean(TRY_SUBMIT,false);
             slot=b.getInt(SLOT,0);ticket=b.getLong(TICKET,0);cancelImage=command==IMAGE_CANCEL;
             button=command==BUTTON;paintSeq=b.getLong(PAINT_SEQ,0);
@@ -55,6 +58,12 @@ public final class RenderService extends Service {
             html=b.getByteArray(HTML);open=b.getBoolean(OPEN);
         }
         boolean valid(){
+            if(local){
+                if(page!=BrowserState.LIVE||y!=0||trySubmit||imageSet||image||form)return false;
+                if(open){
+                    if(hit||textUpdate||html!=null||tapX!=-1||tapY!=-1)return false;
+                }else if(!button&&!textUpdate)return false;
+            }
             if(doc<=0||gen<=0||page<0||page>Pages.URLS.length||w<1||w>1080||h<1||h>1920||
                     q<4||q>16||y<0||y>16384||(long)pw*ph>ViewportPlan.MAX_PIXELS)return false;
             if((hit||imageSet||textUpdate)?paintSeq<=0:paintSeq!=0)return false;
@@ -66,16 +75,16 @@ public final class RenderService extends Service {
             if(imageSet)return !open&&page==Pages.URLS.length&&html!=null&&html.length>0&&html.length<=12288&&tapX==-1&&tapY==-1;
             if(form||image)return !open&&page==Pages.URLS.length&&html==null&&tapX==-1&&tapY==-1;
             if(hit)return !open&&page==Pages.URLS.length&&html==null&&tapX>=0&&tapY>=0&&tapX<w&&tapY<h;
-            if(open&&page==Pages.URLS.length)return html!=null&&html.length>0&&html.length<=65536;
+            if(open&&page==Pages.URLS.length&&!local)return html!=null&&html.length>0&&html.length<=65536;
             return html==null;
         }
         boolean matches(Request prior){
             return prior!=null&&to.equals(prior.to)&&doc==prior.doc&&gen>prior.lastAccepted&&
-                    page==prior.page&&w==prior.w&&h==prior.h&&q==prior.q;
+                    local==prior.local&&page==prior.page&&w==prior.w&&h==prior.h&&q==prior.q;
         }
         void hitReply(byte[] href){
             Bundle b=new Bundle();b.putInt(GEN,gen);
-            if(href!=null)b.putByteArray(button?BUTTON_ID:submitHit?SUBMIT_RESULT:HREF,href);
+            if(href!=null)b.putByteArray(snapshot?NODES:button?BUTTON_ID:submitHit?SUBMIT_RESULT:HREF,href);
             if(button||submitHit)b.putLong(PAINT_SEQ,paintSeq);
             if(image&&href!=null){b.putIntArray(SIZES,lengths);b.putLong(TICKET,ticket);}
             if(anchorY>=0)b.putInt(ANCHOR_Y,anchorY);
@@ -171,6 +180,11 @@ public final class RenderService extends Service {
                     stale.reply("Stale document.",null,null,0);continue;
                 }
             }
+            if(current.snapshot){
+                fields[0]=1;fields[1]=17;fields[2]=generation;fields[3]=++sequence;
+                fields[4]=current.tapX;fields[5]=current.tapY;fields[6]=current.paintSeq;fields[7]=current.y;
+                return EMPTY;
+            }
             if(current.submitHit){
                 fields[0]=1;fields[1]=16;fields[2]=generation;fields[3]=++sequence;
                 fields[4]=current.tapX;fields[5]=current.tapY;fields[6]=current.paintSeq;fields[7]=current.y;
@@ -181,7 +195,7 @@ public final class RenderService extends Service {
                 byte[] data=current.html;current.html=null;
                 fields[0]=1;fields[1]=current.textUpdate?11:14;
                 if(current.imageSet){fields[4]=current.slot;fields[6]=current.ticket;}fields[2]=generation;fields[3]=++sequence;
-                if(current.textUpdate){fields[4]=current.idLen;fields[5]=current.classLen;}
+                if(current.textUpdate){fields[4]=current.idLen;fields[5]=current.classLen;if(current.local)fields[6]=current.paintSeq;}
                 fields[8]=data.length;
                 return data;
             }
@@ -193,7 +207,7 @@ public final class RenderService extends Service {
             fields[0]=1;fields[1]=opening?1:2;fields[2]=generation;fields[3]=++sequence;
             if(!opening){fields[7]=current.y;return EMPTY;}
             fields[4]=current.w;fields[5]=current.h;fields[6]=current.q;
-            byte[] bytes=current.html==null?Pages.bytes(current.page):current.html;
+            byte[] bytes=current.local?LocalDocument.HTML.getBytes(java.nio.charset.StandardCharsets.UTF_8):current.html==null?Pages.bytes(current.page):current.html;
             current.html=null;
             fields[8]=bytes.length;
             return bytes;
@@ -274,6 +288,13 @@ public final class RenderService extends Service {
                 byte[] raw=new byte[rc];
                 hrefBuffer.get(raw);
                 if(current.button){
+                    if(current.local){
+                        if(current.snapshot){finishHit(raw);return;}
+                        if(!java.util.Arrays.equals(raw,new byte[]{117,112,100,97,116,101})){finishHit(null);return;}
+                        clearBuffer();
+                        current.snapshot=true;
+                        return;
+                    }
                     String id=new String(raw,java.nio.charset.StandardCharsets.US_ASCII);
                     finishHit(id.matches("[A-Za-z_][A-Za-z0-9_-]{0,63}")?raw:null);
                     return;

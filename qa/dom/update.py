@@ -25,7 +25,9 @@ def cmd(op, expected=0, x=0, y=0, q=0, scroll=0, data=b'', g=None):
     commands.append((op,gen if g is None else g,x,y,q,scroll,data,expected))
 
 
-page=Path(sys.argv[2]).read_bytes()
+# This suite exercises generic unframed op11. The exact local page now requires
+# a matching hit, read and paint. See qa/interaction/native.py for that path.
+page=Path(sys.argv[2]).read_bytes()+b'\n'
 batch=None
 if len(sys.argv)==4 and sys.argv[3]!='--references':
     import json

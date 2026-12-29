@@ -1,0 +1,74 @@
+namespace reader_session
+
+// Local interaction page only. No parameterized selector or arbitrary text reply.
+priv fn reviewed_node(d:dom.Document,key:str,tag:base.Atom) -> base.NodeId {
+    let .Some(id)=d.atoms.find(key) else {return base.NO_NODE}
+    if d.has_duplicate_id(id) {return base.NO_NODE}
+    let n=d.by_id(d.root,id)
+    if n.is_none() {return base.NO_NODE}
+    let node:view dom.Node=d.at(n)
+    if !(node.ns is .Html) || node.name!=tag || node.kids!=1 || node.first.is_none() ||
+       !(d.at(node.first).kind is .Text) || node.classes.len()>1 {return base.NO_NODE}
+    n
+}
+
+priv fn reviewed_row(d:dom.Document,n:base.NodeId,mut out:str) {
+    let el:view dom.Node=d.at(n)
+    out.push(d.atoms.text(el.id))
+    out.push("\t")
+    out.push(d.at(el.first).text)
+    out.push("\t")
+    if el.classes.len()==1 {out.push(d.atoms.text(el.classes[0]))}
+    out.push("\n")
+}
+
+priv fn reviewed_nodes(p:Page,mut out:[u8]) -> i32 {
+    if !p.reviewed || p.button_blocked || p.update_blocked || p.updates>2 || p.doc.nodes.len()>64 {return 0}
+    let d:view dom.Document=p.doc
+    let a=reviewed_node(d,"update",base.atom.BUTTON)
+    let b=reviewed_node(d,"panel",base.atom.DIV)
+    if a.is_none() || b.is_none() || update_target(d,"panel")!=b {return 0}
+    let parent=d.at(a).parent
+    if parent.is_none() || parent!=d.at(b).parent || !d.is_element(parent,base.atom.MAIN) ||
+       !d.precedes(a,b) || !shown_control(p,a) || !shown_control(p,b) {return 0}
+    let body=d.at(parent).parent
+    if body.is_none() || !d.is_element(body,base.atom.BODY) {return 0}
+    // Check before copying any field. Even host-written values stay private.
+    if form_attr(d,a,"type")!="button" || !d.at(a).classes.is_empty() ||
+       d.at(d.at(a).first).text!="Update" || form_attr(d,b,"aria-live")!="polite" {return 0}
+    let text:view str=d.at(d.at(b).first).text
+    if p.updates==0 && text!="Ready" {return 0}
+    if p.updates==1 && text!="Queued" {return 0}
+    if p.updates<2 && !d.at(b).classes.is_empty() {return 0}
+    if p.updates==2 && (text!="Updated · पुणे" || d.at(b).classes.len()!=1 ||
+        d.atoms.text(d.at(b).classes[0])!="expanded") {return 0}
+    let rows=""
+    reviewed_row(d,a,mut rows)
+    reviewed_row(d,b,mut rows)
+    if rows.len()>96 || rows.len()>out.len() {return -1}
+    for i in 0..rows.len() {out[i]=rows.byte(i)}
+    rows.len().to_i32()
+}
+
+pub fn Session.reviewed_click(s:Session,generation:u64,x:u32,y:u32,scroll:u32,frame:u64,matched:bool,mut out:[u8]) -> i32 {
+    if generation==0 || generation!=s.active {return -2}
+    if frame==0 || x>=s.width || y>=s.height || scroll>s.page_h-s.height || out.len()<96 {return -1}
+    if !matched || scroll!=0 {return 0}
+    if s.page is .Some(p) {
+        if p.frame_seq!=frame || p.frame_y!=scroll {return 0}
+        return reviewed_nodes(p,mut out)
+    }
+    -2
+}
+
+// Never allow a generic write to skip the interaction-page state machine.
+// A framed update is invalid on all other pages, even one with matching node IDs.
+priv fn permits_update(s:Session,frame:u64,permit:u64,id_len:u32,class_len:u32,data:[u8]) -> bool {
+    if s.page is .Some(p) {
+        if !p.reviewed {return frame==0}
+        if frame==0 || frame!=permit || p.frame_seq!=frame || p.frame_y!=0 || id_len!=5 {return false}
+        if p.updates==0 {return class_len==0 && update_string(data)=="panelQueued"}
+        if p.updates==1 {return class_len==8 && update_string(data)=="panelexpandedUpdated · पुणे"}
+    }
+    false
+}

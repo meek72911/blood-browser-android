@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Blood page interaction</title>
+<style>
+body{margin:16px;font:18px/28px sans-serif;background:white;color:#102d2a}
+#panel{height:48px;background:#d7edeb}
+#panel.expanded{height:112px}
+input,button{font:inherit;min-height:48px}
+</style>
+<main>
+<button id="update" type="button">Update</button>
+<div id="panel" aria-live="polite">Ready</div>
+<form id="lookup" action="page.html" method="get">
+<label for="q">Place</label><input id="q" type="search" name="q">
+<button type="submit">Search</button>
+</form>
+</main>
+<script>
+const panel = document.querySelector('#panel');
+const term = new URL(location.href).searchParams.get('q');
+if (term !== null) panel.textContent = 'Result · ' + term;
+document.querySelector('#update').addEventListener('click', () => {
+  panel.textContent = 'Queued';
+  Promise.resolve().then(() => {
+    panel.classList.add('expanded');
+    panel.textContent = 'Updated · पुणे';
+  });
+});
+</script></html>

@@ -1,6 +1,6 @@
 # Blood Browser for Android
 
-This is an experimental ARM64 browser for small, public static documents. It is a source snapshot of Android 0.9.8. **Do not use it for accounts, secrets or everyday browsing.** It has no page JavaScript, general form support, general remote subresource loader, general cookie support, durable HTTP cache, media playback, background download manager or third-party extensions. Public Android browsing and device frame pacing have yet to be verified.
+This is an experimental ARM64 browser for small, public static documents. It is a source snapshot of Android 0.9.9. **Do not use it for accounts, secrets or everyday browsing.** It has no website JavaScript, general form support, general remote subresource loader, general cookie support, durable HTTP cache, media playback, background download manager or third-party extensions. Public Android browsing and device frame pacing have yet to be verified.
 
 The isolated rendering service uses Blood for HTML, CSS, layout, font shaping, retained scene painting, text-link detection, section targets, simple search discovery and a restricted inline PNG or separately approved small PNGs. Android Java handles the Activity, tabs, prompts, public HTTPS policy, platform TLS, optional encrypted sessions and bitmap presentation. A small C bridge carries bounded commands over JNI. There is no WebView or remote image service.
 
@@ -12,7 +12,7 @@ The **Load page image** menu item checks for a small, fixed-size PNG on the curr
 
 On eligible pages **Downloads** lists same-origin links without queries, including explicit download links. Review the full path before making a request. Only one public, anonymous foreground transfer up to 32 MiB is supported. Pause and resume require a compatible server. Changing tabs or leaving the app can discard the job. The private temporary file is unlinked before data arrives but its bytes are unencrypted. Pick a trusted destination and a name ending in .bin. You can enter an independently obtained [SHA-256 checksum](docs/DOWNLOAD-CHECKSUM.md) before transfer. A mismatch blocks the save picker. A separate SHA-256 readback comparison detects copy errors. It cannot establish that a file is safe. A provider error may leave an incomplete file. No automatic opening. The transport, file picker and upgrade behavior still need physical testing.
 
-The retained renderer can now apply bounded text and class changes. The Android command path has no public script injection API and no page runtime. The [native update test](docs/DOM-UPDATE.md) uses synthetic commands. Ordinary navigation remains anonymous. The only cookie-capable feature is the explicitly reviewed temporary reader. CSP diagnostics remain separate.
+The retained renderer can now apply bounded text and class changes. The Android command path has no public script injection API and no public website runtime. The [native update test](docs/DOM-UPDATE.md) uses synthetic commands. Ordinary navigation remains anonymous. The only cookie-capable feature is the explicitly reviewed temporary reader. CSP diagnostics remain separate.
 
 ## Foreground page cache
 
@@ -33,6 +33,8 @@ The [button lookup](qa/button/README.md) maps a tap to an untrusted ID for a res
 Use Linux x86-64, Java 21, ECJ 3.41.0, Python 3, Bash, GNU binutils, GCC, clang and LLD 19. Install Blood 0.0.25 on PATH and Android SDK platform 36, Build Tools 36.0.0 and NDK r27c. Set JAVA_HOME, ANDROID_HOME, ANDROID_NDK_HOME and ECJ to the local JDK, SDK, NDK and ECJ jar respectively. The first build fetches locked Blood packages. Use empty native build directories.
 
 ~~~bash
+python3 -B runtime/fetch.py --pinned
+export JS_DEPS="$PWD/runtime/deps"
 export JNI_INCLUDE="$JAVA_HOME/include" JNI_PLATFORM="$JAVA_HOME/include/linux"
 export ANDROID_CLANG="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang"
 export TOOLS="$ANDROID_HOME/build-tools/36.0.0"
@@ -52,7 +54,7 @@ bash build.sh
 
 The Android build compiles the app and Java fixtures, checks the native pair and produces an **unsigned** APK. The manifest keeps the original application ID. This repository contains no signing material or APK. Building your own version does not make it an upgrade for an existing installation. Preserve any existing profile. Use a separate test environment.
 
-The host checks exercise Linux JNI and synthetic documents. No real phone, 120 Hz, battery, GPU or Android site compatibility results are claimed. The local interaction fixture in qa/device/page.html is an open acceptance test. Its click requires JavaScript and does not work here.
+The host checks exercise Linux JNI and synthetic documents. No real phone, 120 Hz, battery, GPU or Android site compatibility results are claimed. The local interaction fixture in qa/device/page.html is an open acceptance test. Only the built-in Interactive local page can dispatch this click. Opening the same HTML as a website leaves scripts disabled.
 
 ## Source and licenses
 
@@ -85,3 +87,11 @@ The app can [reuse rendered rows](docs/ARTICLE-SCROLL.md) while scrolling some p
 ## Typed addresses and recovery
 
 Enter a public ASCII hostname with a Unicode path such as `https://example.org/पुणे`. [Typed HTTPS rules](docs/TYPED-ROUTING.md) handle explicit HTTPS port 443 and reject some ambiguous searches. Use `search:` only to deliberately send public words to the search provider. [Download metadata checks](docs/DOWNLOAD-BOUNDARY.md) reject ambiguous resume validators. Some persistent-connection servers will be refused. If an encrypted session pauses, [retry from the menu](docs/RESTORE.md) using a disposable profile.
+
+## Local interaction and history export
+
+From a normal local page on Android 10 or later, choose **⋯ → Interactive local page → Update**. This exercises a [single built-in document](docs/INTERACTION.md) with its own isolated Blood renderer and a separate AndroidX JavaScriptEngine 1.1.1 isolate supplied by the installed WebView provider. The provider supplies JavaScript only. Blood paints the page. The isolate runs one fixed click handler and a Promise. Two authorized mutations change the panel label and height. The final result becomes visible only after native readback. External documents, private tabs and extensions have no access. The search form on this local exercise is inert. Compatible device and provider tests are pending.
+
+The browser now supports [export of tab history](docs/HISTORY-EXPORT.md) to a new, empty text document through the Android picker. Review the eligible site origins before choosing a file. A partial or complete copy can remain after cancellation.
+
+The runtime build checks all 18 dependency hashes in runtime/dependencies.lock, embeds their license texts and ships their [component inventory](runtime/DEPENDENCIES.txt). The upstream WebView provider itself is supplied by the device. This source snapshot includes no downloaded archives, personal data or credentials.

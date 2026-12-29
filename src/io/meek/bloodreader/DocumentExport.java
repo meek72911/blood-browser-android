@@ -29,6 +29,13 @@ final class DocumentExport {
         return capture(encoded,64*(2048+2),"blood-bookmarks.txt");
     }
 
+    /** Bounded site-only text previously shown in the history preview. */
+    static Snapshot history(String sites)throws IOException{
+        final int limit=32*263; // HTTPS scheme, 253 DNS bytes, slash and newline
+        if(sites==null||sites.length()>limit)throw new IOException("History size");
+        return capture(sites.getBytes(StandardCharsets.UTF_8),limit,"blood-tab-history.txt");
+    }
+
     private static Snapshot capture(byte[] html,int max,String suggestedName)throws IOException{
         if(html==null||html.length==0||html.length>max)
             throw new IOException("No exportable source");

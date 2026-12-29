@@ -67,7 +67,11 @@ for q in (4,11,12):
     paint()
     button(screen=first)
     button(b'update')
-    cmd(11,x=5,y=8,data=b'panelexpandedUpdated')
+    if baseline:
+        cmd(11,x=5,y=8,data=b'panelexpandedUpdated')
+    else:
+        cmd(17,b'update\tUpdate\t\npanel\tReady\t\n',x=40,y=40,q=frame)
+        cmd(11,x=5,q=frame,data=b'panelQueued')
     button()
     stale=frame
     paint(label='after')

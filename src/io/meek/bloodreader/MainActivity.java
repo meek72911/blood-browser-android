@@ -169,7 +169,7 @@ public final class MainActivity extends Activity {
             finally{if(mem!=null)mem.close();}
         }
     });
-    private Bitmap decode(SharedMemory mem,int w,int h)throws Exception{
+    Bitmap decode(SharedMemory mem,int w,int h)throws Exception{
         ByteBuffer raw=mem.mapReadOnly();Bitmap bmp=null;
         try{
             if(!pixelProbeDone){
@@ -384,7 +384,20 @@ public final class MainActivity extends Activity {
             status.setText("Check cache cleanup in the menu. Files may remain.");
     }
     @Override protected void onSaveInstanceState(Bundle b){persist();b.putString(SESSION,(privateMode()?normal:browser).encode());super.onSaveInstanceState(b);}
-    @Override protected void onPause(){dismissTabs();addressEpoch++;address.invalidateSource();endSite();dismissValidation();if(runningValidation!=null){cancelFetch();updateChrome();}buttonListener=null;resumed=false;settleFractional();closeCacheOptions();tapToken++;closeSearch();if(loadingImage){cancelFetch();updateChrome();}super.onPause();}
+    private LocalInteraction interaction;
+    private void endInteraction(){
+        if(interaction!=null){interaction.close();interaction=null;}
+    }
+    private void startInteraction(){
+        if(!resumed||closed||privateMode()||isFinishing()||restoring||!isLocal()||
+                liveCancel!=null||Build.VERSION.SDK_INT<29)return;
+        endInteraction();
+        final int bound=epoch;
+        interaction=new LocalInteraction(this,decoder,()->resumed&&!closed&&!privateMode()&&
+                !isFinishing()&&epoch==bound&&isLocal()&&liveCancel==null);
+        interaction.show();
+    }
+    @Override protected void onPause(){endInteraction();dismissHistoryPreview();dismissTabs();addressEpoch++;address.invalidateSource();endSite();dismissValidation();if(runningValidation!=null){cancelFetch();updateChrome();}buttonListener=null;resumed=false;settleFractional();closeCacheOptions();tapToken++;closeSearch();if(loadingImage){cancelFetch();updateChrome();}super.onPause();}
     @Override protected void onStop(){revokeCache(false);downloads.onStop();discardExternal();stopGestureMetrics();cancelRenderTick();if(liveCancel!=null){cancelFetch();updateChrome();status.setText("Request canceled while app backgrounded.");}persist();super.onStop();}
     private android.graphics.drawable.GradientDrawable surface(int color,int line,int radius){
         android.graphics.drawable.GradientDrawable bg=new android.graphics.drawable.GradientDrawable();
@@ -415,6 +428,7 @@ public final class MainActivity extends Activity {
     }
     private void hideKeyboard(){((InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(address.getWindowToken(),0);address.clearFocus();}
     private void cancelFetch(){
+        cancelHistoryExport();
         endSite();dismissValidation();
         if(validationLive!=null){validationLive.set(false);validationLive=null;}
         if(runningValidation!=null){runningValidation.close();runningValidation=null;}
@@ -1161,7 +1175,7 @@ public final class MainActivity extends Activity {
         dialog().setTitle("Reading view").setView(pane).setPositiveButton("Done",null).show();
     }
     private void startImport(){
-        if(privateMode()||closed||importing||pendingSource!=null||exporting!=null)return;
+        if(privateMode()||closed||importing||pendingHistory!=null||pendingSource!=null||exporting!=null)return;
         importing=true;
         try{startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("text/plain")
                 .addCategory(Intent.CATEGORY_OPENABLE),IMPORT_MARKS);}
@@ -1192,8 +1206,80 @@ public final class MainActivity extends Activity {
             }catch(Exception failure){ui.post(()->{if(!closed&&owner==profileEpoch)status.setText("Use up to 64 HTTPS addresses, one per line.");});}
         });
     }
+    private android.app.AlertDialog historyPreview;
+    private HistoryPicker pendingHistory;
+    private java.util.concurrent.atomic.AtomicBoolean historyWrite;
+    private void dismissHistoryPreview(){
+        if(historyPreview!=null){historyPreview.dismiss();historyPreview=null;}
+    }
+    private void cancelHistoryExport(){
+        pendingHistory=null;
+        dismissHistoryPreview();
+        if(historyWrite!=null)historyWrite.set(true);
+    }
+    private boolean historyAvailable(){
+        return !closed&&!isFinishing()&&!privateMode()&&!restoring&&!browser.active().current().noStore&&
+            !importing&&pendingSource==null&&exporting==null&&!downloads.active()&&
+            liveCancel==null&&!pageCache.reserved();
+    }
+    private boolean historyCurrent(HistoryPicker h){
+        return historyAvailable()&&h.profile==profileEpoch&&h.epoch==epoch&&h.navigation==liveRequest&&
+            h.tab==browser.active()&&h.preview.equals(HistoryExport.preview(browser,false));
+    }
+    private void exportHistory(){
+        if(!resumed||!historyAvailable()||historyPreview!=null||pendingHistory!=null)return;
+        String sites=HistoryExport.preview(browser,privateMode());
+        if(sites.isEmpty()){status.setText("No eligible sites in this tab.");return;}
+        final HistoryPicker h;
+        try{h=new HistoryPicker(profileEpoch,epoch,liveRequest,browser.active(),sites);}
+        catch(java.io.IOException failure){status.setText("History export unavailable.");return;}
+        TextView text=new TextView(this);text.setSaveEnabled(false);
+        text.setTextDirection(View.TEXT_DIRECTION_LTR);text.setPadding(dp(22),dp(12),dp(22),dp(12));
+        text.setTextSize(16);text.setTextColor(ink);text.setBackgroundColor(paper);
+        text.setText("This tab through the current page, oldest first. Only HTTPS sites are included. "+
+            "Paths and visits with query strings are omitted. Anyone with the file can read these visits. "+
+            "Choose a new, empty .txt file. Canceling after a write starts may leave a partial or complete copy.\n\n"+sites);
+        ScrollView scroll=new ScrollView(this);scroll.setSaveEnabled(false);scroll.addView(text);
+        android.app.AlertDialog preview=dialog().setTitle("Export tab history?").setView(scroll)
+            .setNegativeButton("Cancel",null).setPositiveButton("Choose file",(owner,i)->{
+                if(owner!=historyPreview||!((android.app.AlertDialog)owner).isShowing()||
+                   !resumed||pendingHistory!=null||!historyCurrent(h))return;
+                pendingHistory=h;
+                try{startActivityForResult(h.create(),h.request);}
+                catch(RuntimeException unavailable){pendingHistory=null;status.setText("No file picker available.");}
+            }).create();
+        historyPreview=preview;
+        preview.setOnDismissListener(d->{if(historyPreview==d)historyPreview=null;});
+        preview.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        preview.show();
+        preview.getButton(DialogInterface.BUTTON_POSITIVE).setFilterTouchesWhenObscured(true);
+    }
+    private void historyResult(int result,Intent data){
+        HistoryPicker h=pendingHistory;pendingHistory=null;
+        if(h==null||!historyCurrent(h))return;
+        if(result!=RESULT_OK){status.setText("History export canceled.");return;}
+        final android.net.Uri uri;
+        try{uri=HistoryPicker.destination(this,data);}
+        catch(Exception refused){status.setText("Choose a new readable and writable .txt document.");return;}
+        final DocumentExport.Snapshot snapshot=h.snapshot;
+        final java.util.concurrent.atomic.AtomicBoolean stop=new java.util.concurrent.atomic.AtomicBoolean();
+        historyWrite=exporting=stop;status.setText("Saving tab history · cancel in menu");
+        exportIo.execute(()->{
+            String message="History export unverified. Check the new file for partial data.";
+            try{
+                HistoryPicker.save(getContentResolver(),uri,snapshot,stop);
+                message="Verified tab history · "+snapshot.size+" bytes";
+            }catch(Exception failed){/* Provider messages can include private paths. */}
+            final String outcome=message;
+            ui.post(()->{
+                if(historyWrite==stop)historyWrite=null;
+                if(exporting==stop)exporting=null;
+                if(!closed&&!privateMode()&&!stop.get())status.setText(outcome);
+            });
+        });
+    }
     private void exportMarks(){
-        if(privateMode()||closed||pendingSource!=null||exporting!=null||importing)return;
+        if(privateMode()||closed||pendingHistory!=null||pendingSource!=null||exporting!=null||importing)return;
         dialog().setTitle("Export web bookmarks?").setMessage("The text file includes full URLs, including searches or access tokens. Choose a trusted location. Local pages are excluded.")
             .setNegativeButton("Cancel",null).setPositiveButton("Export",(d,i)->{
                 if(privateMode()||closed)return;
@@ -1215,7 +1301,7 @@ public final class MainActivity extends Activity {
     private java.util.concurrent.atomic.AtomicBoolean exporting;
     private void saveSource(){
         if(browser.active().current().noStore)return;
-        if(privateMode()||closed||pendingSource!=null||exporting!=null)return;
+        if(privateMode()||closed||pendingHistory!=null||pendingSource!=null||exporting!=null)return;
         try{
             pendingSource=DocumentExport.snapshot(isLocal()?Pages.bytes(page):liveHtml);
             chooseDestination();
@@ -1225,6 +1311,7 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onActivityResult(int request,int result,Intent data){
         super.onActivityResult(request,result,data);
+        if(pendingHistory!=null&&request==pendingHistory.request){historyResult(result,data);return;}
         if(downloads.result(request,result,data))return;
         if(request==IMPORT_MARKS){importResult(result,data);return;}
         if(request!=CREATE_SOURCE)return;
@@ -1278,6 +1365,9 @@ public final class MainActivity extends Activity {
         java.util.ArrayList<Runnable> actions=new java.util.ArrayList<>();
         rows.add(privateMode()?"Close private tabs":"Open private tabs");actions.add(this::togglePrivate);
         rows.add("Reading view and find");actions.add(this::showReader);
+        if(!privateMode()&&isLocal()&&Build.VERSION.SDK_INT>=29){
+            rows.add("Interactive local page");actions.add(this::startInteraction);
+        }
         if(canReviewSite(entry,menuEpoch)&&pageCache.available()){
             rows.add("Temporary site session");actions.add(()->reviewSite(entry,menuEpoch));
         }
@@ -1320,12 +1410,19 @@ public final class MainActivity extends Activity {
         rows.add("Recent local pages");actions.add(()->showRouteList("Recent pages",browser.recent()));
         if(!privateMode()){
             if(exporting!=null){
-                rows.add("Cancel saving source");actions.add(()->{if(exporting!=null)exporting.set(true);});
+                if(historyWrite!=null){
+                    rows.add("Cancel history export");actions.add(()->{
+                        if(historyWrite!=null){historyWrite.set(true);status.setText("Canceled. Check for a partial history file.");}
+                    });
+                }else{rows.add("Cancel saving source");actions.add(()->{if(exporting!=null)exporting.set(true);});}
             }else if(!entry.noStore&&(isLocal()||liveHtml!=null)){
                 rows.add("Save page source");actions.add(this::saveSource);
             }
             rows.add("Import web bookmarks");actions.add(this::startImport);
             rows.add("Export web bookmarks");actions.add(this::exportMarks);
+            if(historyAvailable()&&pendingHistory==null&&!HistoryExport.preview(browser,false).isEmpty()){
+                rows.add("Export tab history");actions.add(this::exportHistory);
+            }
             if(cacheReviewable(entry,pageCache.owner())){
                 rows.add("Check cached version");actions.add(()->reviewCached(entry,menuEpoch));
             }
@@ -1514,6 +1611,7 @@ public final class MainActivity extends Activity {
     private void cancelRenderTick(){if(renderPosted&&viewport!=null){viewport.removeCallbacks(renderTick);renderPosted=false;}}
     private void scheduleLatest(){if(renderPosted){coalesced++;return;}renderPosted=true;viewport.postOnAnimation(renderTick);}
     private void clearFrame(){
+        endInteraction();
         // Never reclassify an outstanding speculative reply as an exact frame
         // when the same entry loses eligibility before the worker returns.
         if(pendingPair&&waiting&&pendingEpoch==epoch)epoch++;
@@ -1658,7 +1756,7 @@ public final class MainActivity extends Activity {
     }
     private void handleBack(){if(liveCancel!=null)reload();else if(inPage.can(-1)||browser.active().canBack())move(-1);else if(privateMode())togglePrivate();else finish();}
     @Override public void onBackPressed(){handleBack();}
-    @Override protected void onDestroy(){closed=true;dismissTabs();revokeCache(false);pageCache.shutdown();downloads.clear();closeSearch();discardExternal();pendingSource=null;if(exporting!=null)exporting.set(true);exportIo.shutdownNow();if(unregisterBack!=null)unregisterBack.run();cancelRenderTick();stopMetrics();cancelFetch();fetcher.shutdownNow();decoder.shutdown();ui.removeCallbacks(watchdog);if(bound){unbindService(connection);bound=false;}for(int i=0;i<cacheCount;i++){cache[i].map.recycle();cache[i]=null;}cacheCount=0;frame=null;super.onDestroy();}
+    @Override protected void onDestroy(){endInteraction();closed=true;dismissTabs();revokeCache(false);pageCache.shutdown();downloads.clear();closeSearch();discardExternal();pendingSource=null;if(exporting!=null)exporting.set(true);exportIo.shutdownNow();if(unregisterBack!=null)unregisterBack.run();cancelRenderTick();stopMetrics();cancelFetch();fetcher.shutdownNow();decoder.shutdown();ui.removeCallbacks(watchdog);if(bound){unbindService(connection);bound=false;}for(int i=0;i<cacheCount;i++){cache[i].map.recycle();cache[i]=null;}cacheCount=0;frame=null;super.onDestroy();}
     private final class Viewport extends View{
         private float last,carry;private boolean singleTouch;private final Paint paint=new Paint(Paint.FILTER_BITMAP_FLAG);private final Rect source=new Rect(),target=new Rect();
         private final OverScroller fling=new OverScroller(MainActivity.this);
