@@ -83,11 +83,49 @@ public final class CacheDiskTest {
             ok(disk.owner.lookup(previous.session,a,false)==null);
             ok(disk.owner.lookup(disk.owner.session,a,false)==null);
             for(int i=0;i<7;i++)put(disk.owner,route("page"+i),BODY);
-            ok(records().size()==CacheOwner.COUNT);
-            char[] large=new char[65536];Arrays.fill(large,'x');
+            ok(records().size()==CacheOwner.ORIGIN_COUNT);
+            char[] large=new char[CacheOwner.ORIGIN_BYTES-CacheOwner.SealedStore.OVERHEAD];Arrays.fill(large,'x');
             put(disk.owner,route("first"),new String(large));
             put(disk.owner,route("second"),new String(large));
-            ok(records().size()==1&&Files.size(records().get(0))==65564);
+            ok(records().size()==1&&Files.size(records().get(0))==CacheOwner.ORIGIN_BYTES);
+        }
+    }
+    static void originPressure()throws Exception{
+        RouteGate.Approved x=RouteGate.approveUrl("https://peer.example.org/page");
+        char[] large=new char[65508];Arrays.fill(large,'b');
+        try(CacheDisk disk=open()){
+            CacheOwner o=disk.owner;
+            put(o,x,new String(large));
+            Path protectedRecord=records().get(0);
+            put(o,route("first"),new String(large));
+            put(o,route("second"),new String(large));
+            ok(Files.exists(protectedRecord)&&o.lookup(o.session,x,false).length==large.length);
+            ok(records().size()==2&&records().stream().allMatch(t->t.toFile().length()==65536));
+            for(int i=0;i<3;i++)put(o,route("a"+i),BODY);
+            for(int i=0;i<3;i++)put(o,RouteGate.approveUrl("https://peer.example.org/b"+i),BODY);
+            ok(records().size()==4&&o.lookup(o.session,x,false)==null);
+        }
+        ok(records().isEmpty());
+        CacheDisk blocked=open();
+        CacheOwner o=blocked.owner;
+        put(o,route("old"),BODY);
+        Path victim=records().get(0);
+        put(o,x,BODY);put(o,route("new"),BODY);
+        // The synthetic temporary directory belongs only to this test. The adapter
+        // must neither follow nor recursively remove an unexpected directory.
+        Files.delete(victim);Files.createDirectory(victim);
+        RouteGate.Approved incoming=route("next");
+        ok(!o.commit(o.begin(o.session,incoming,false),page(o,incoming,NORMAL,BODY),false));
+        ok(!o.session.active()&&o.lookup(o.session,x,false)==null);
+        denied(blocked::close);
+        ok(keys.active==null&&Files.isDirectory(victim)&&records().size()==1);
+        denied(()->CacheDisk.clear(root,keys));
+        Files.delete(victim);
+        CacheDisk.clear(root,keys);
+        ok(records().isEmpty());
+        try(CacheDisk clean=open()){
+            ok(clean.owner.lookup(clean.owner.session,incoming,false)==null);
+            put(clean.owner,x,BODY);
         }
     }
     static void corruption()throws Exception{
@@ -150,7 +188,7 @@ public final class CacheDiskTest {
     public static void main(String[] args)throws Exception{
         root=Files.createTempDirectory("cache-disk-test-");
         dir=root.resolve("http-cache-v1");
-        lifecycle();corruption();failures();
+        lifecycle();originPressure();corruption();failures();
         Files.write(dir.resolve(".lock"),new byte[]{42});
         denied(()->open());
         ok(Files.size(dir.resolve(".lock"))==1);

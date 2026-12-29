@@ -19,6 +19,8 @@ import javax.crypto.spec.GCMParameterSpec;
  * The caller must apply route, tracker and lifecycle checks before and after accessing it. */
 final class CacheOwner implements AutoCloseable {
     static final int COUNT=4, BYTES=128*1024;
+    // Count ciphertext, including the IV and authentication tag, just like CacheDisk.
+    static final int ORIGIN_COUNT=COUNT/2, ORIGIN_BYTES=BYTES/2;
     final SecureHttps.CacheSession session;
     private final LongSupplier clock;
     private final SealedStore store;
@@ -75,9 +77,10 @@ final class CacheOwner implements AutoCloseable {
         final String id=UUID.randomUUID().toString();
         final int length;
         final URI url;
+        final String origin;
         SecureHttps.ResponsePolicy policy;
         Entry(SecureHttps.Page page,int bytes){
-            url=page.url;policy=page.policy;length=bytes+SealedStore.OVERHEAD;
+            url=page.url;origin=RouteGate.origin(url);policy=page.policy;length=bytes+SealedStore.OVERHEAD;
         }
     }
     static final class Ticket {
@@ -162,7 +165,9 @@ final class CacheOwner implements AutoCloseable {
         return refresh(owner,route,sensitive,stillAllowed,cancel,SecureHttps::validateConditional);
     }
     private synchronized boolean current(Object token,Entry entry,BooleanSupplier allowed){
-        return !closed&&validating==token&&index.get(entry.url.toString())==entry&&allowed.getAsBoolean();
+        // A synchronous policy check can revoke the session or supersede this request.
+        if(closed||!session.active()||validating!=token||!allowed.getAsBoolean())return false;
+        return session.active()&&validating==token&&index.get(entry.url.toString())==entry;
     }
     boolean refresh(SecureHttps.CacheSession owner,RouteGate.Approved route,boolean sensitive,
                     BooleanSupplier stillAllowed,SecureHttps.Cancellation cancel,ValidationWire wire){
@@ -176,7 +181,7 @@ final class CacheOwner implements AutoCloseable {
         final Entry entry;
         final String url;
         synchronized(this){
-            if(closed||owner!=session||sensitive||stillAllowed==null||cancel==null||wire==null||
+            if(closed||!session.active()||owner!=session||sensitive||stillAllowed==null||cancel==null||wire==null||
                pending!=null||validating!=null||(replacement==null)!=(expected==null))return false;
             try{
                 url=key(route);
@@ -232,34 +237,53 @@ final class CacheOwner implements AutoCloseable {
     /** Begin a full GET after a miss or explicit reload. Evict before replacement, including
      * protected requests, so a rejected/no-store reload cannot resurrect prior bytes. */
     synchronized Ticket begin(SecureHttps.CacheSession owner,RouteGate.Approved route,boolean sensitive){
-        if(closed||owner!=session)return null;
+        if(closed||!session.active()||owner!=session)return null;
         validating=null;pending=null;
         try{
             String url=key(route);
             if(url==null)return null;
             prune();
             forget(url);
-            if(!sensitive)pending=new Ticket(url);
+            if(!sensitive&&session.active())pending=new Ticket(url);
             return pending;
         }catch(Exception failed){close();return null;}
     }
     synchronized void cancel(Ticket ticket){if(pending==ticket)pending=null;}
 
+    // Admission runs under the owner monitor. Scan the four access-ordered slots
+    // without touching their order. Retained validators consume their full record.
+    private String victim(Entry next){
+        String oldest=null;
+        int count=1, bytes=next.length;
+        for(Map.Entry<String,Entry> item:index.entrySet()){
+            Entry e=item.getValue();
+            if(!e.origin.equals(next.origin))continue;
+            if(oldest==null)oldest=item.getKey();
+            count++;bytes+=e.length;
+            if(count>ORIGIN_COUNT||bytes>ORIGIN_BYTES)return oldest;
+        }
+        // Only compete with other origins after this origin fits its own budget.
+        return index.size()>=COUNT||size+next.length>BYTES?index.keySet().iterator().next():null;
+    }
+
     synchronized boolean commit(Ticket ticket,SecureHttps.Page page,boolean sensitive){
-        if(closed||ticket==null||ticket!=pending)return false;
+        if(closed||!session.active()||ticket==null||ticket!=pending)return false;
         pending=null;
         byte[] body=null;
         Entry e=null;
         try{
-            if(page==null)return false;
-            if(sensitive||page.noStore||page.hasCsp||!ticket.url.equals(page.url.toString())){
-                forget(page.url.toString());
-                return false;
-            }
+            // begin retired the ticket URL. Only CachedPage may invalidate a separately
+            // approved same-origin redirect target. A mismatched reply has no authority.
+            if(page==null||page.url==null||!ticket.url.equals(page.url.toString())||
+               sensitive||page.noStore||page.hasCsp)return false;
             if(!page.policy.reusableFor(session,page.url,prune()))return false;
             body=NetworkDocument.html(page.contentType,page.text);
+            // Oversized pages remain displayable. Never evict a sibling to fit one.
+            if(body.length>ORIGIN_BYTES-SealedStore.OVERHEAD)return false;
             e=new Entry(page,body.length);
-            while(index.size()>=COUNT||size+e.length>BYTES)forget(index.keySet().iterator().next());
+            String oldest;
+            while(session.active()&&(oldest=victim(e))!=null)forget(oldest);
+            if(!session.active())return false;
             store.write(e,body);
             if(!page.policy.reusableFor(session,page.url,prune())){
                 store.backend.remove(e.id);

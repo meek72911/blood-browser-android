@@ -1,0 +1,15 @@
+# Recovery and cache ownership review
+
+## Startup behavior in 096
+
+Restoring an opted-in normal session already restores addresses without replaying a failed web document. MainActivity.restoreWeb checks that the active request, normal profile, address and local state still match before switching. BrowserState.restore validates each saved URL. No web body, cache identity, session authority or active transient entry is reconstructed. MainActivity's render dispatch stops when a web body is absent and requires an explicit Go or Reload. A failed manual load does not provide a new document to persist. The synthetic restart test reopens grouped and ungrouped payloads three times and rejects a malformed URL. It tests only the codec.
+
+An unreadable session is a separate case. The Activity retains local tabs on a read error but the saved preference permits another read on the next startup. There is no automatic-versus-manual distinction in SessionStore.read. Avoid silently destroying saved URLs or turning off a user's preference after a transient Keystore failure. If repeated decrypt or decode failures cause startup instability on devices, separate explicit retry from automatic loading in the Activity, pause automatic attempts after an incomplete restore and leave manual Restore tabs and Forget available. Preserve the prior encrypted file until a verified write or explicit removal. Bound the stream after AtomicFile opens its selected record, including a recovered backup. The current base-file length check happens before readFully. No Activity, session format, persistent key or startup behavior changes here.
+
+## Patch
+
+1. A cache ticket authorizes a single canonical HTTPS URL. CacheOwner.begin retires that exact old key before a replacement. A mismatched reply now consumes the ticket without deleting another record. CachedPage remains responsible for separately checking and retiring an approved same-origin redirect target. UserRevalidation already checks the exact URL.
+2. A revoked owner cannot issue a ticket or begin validation. Policy checks recheck the owner and validation token after a synchronous callback. Eviction stops on observed revocation before starting a new record write. An already-running write still uses the existing post-write policy check and cleanup. Session shutdown and key destruction continue to belong to StorageLifetime and CacheDisk.
+3. These checks narrow internal authority. Normal document callers already rejected the forged response in the test. The revoked validation fixture uses a fake callback and records attempted handoff to a stub. It sends no network data. A backend can still have an operation in progress when revocation starts. This patch cannot cancel synchronous storage I/O.
+
+Run `bash build.sh` for CacheBoundaryTest, OriginQuotaTest and RestartBoundaryTest. These fixtures use synthetic responses and injected keys. Android Keystore, actual crash recovery, storage cleanup timing and network behavior still require device testing.

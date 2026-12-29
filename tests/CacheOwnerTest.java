@@ -122,15 +122,19 @@ public final class CacheOwnerTest {
     static void bounded()throws Exception{
         Memory m=new Memory();
         CacheOwner o=owner(m);
-        for(int i=0;i<4;i++)put(o,route("p"+i),BODY);
+        for(int i=0;i<2;i++)put(o,route("p"+i),BODY);
+        for(int i=2;i<4;i++)put(o,RouteGate.approveUrl("https://peer.example.org/p"+i),BODY);
         ok(o.lookup(o.session,route("p0"),false)!=null);
         put(o,route("p4"),BODY);
         ok(m.records.size()==4&&o.lookup(o.session,route("p1"),false)==null);
-        char[] chars=new char[65536];Arrays.fill(chars,'b');
+        o.close();
+        o=owner(m);
+        int limit=CacheOwner.ORIGIN_BYTES-CacheOwner.SealedStore.OVERHEAD;
+        char[] chars=new char[limit];Arrays.fill(chars,'b');
         put(o,route("x"),new String(chars));
         put(o,route("y"),new String(chars));
         ok(m.records.size()==1&&o.lookup(o.session,route("x"),false)==null);
-        ok(o.lookup(o.session,route("y"),false).length==65536);
+        ok(o.lookup(o.session,route("y"),false).length==limit);
         o.close();
     }
     static void failures()throws Exception{

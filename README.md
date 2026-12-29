@@ -1,6 +1,6 @@
 # Blood Browser for Android
 
-This is an experimental ARM64 browser for small, public static documents. It is a source snapshot of Android 0.9.5. **Do not use it for accounts, secrets or everyday browsing.** It has no page JavaScript, general form support, general remote subresource loader, general cookie support, durable HTTP cache, media playback, background download manager or third-party extensions. Public Android browsing and device frame pacing have yet to be verified.
+This is an experimental ARM64 browser for small, public static documents. It is a source snapshot of Android 0.9.6. **Do not use it for accounts, secrets or everyday browsing.** It has no page JavaScript, general form support, general remote subresource loader, general cookie support, durable HTTP cache, media playback, background download manager or third-party extensions. Public Android browsing and device frame pacing have yet to be verified.
 
 The isolated rendering service uses Blood for HTML, CSS, layout, font shaping, retained scene painting, text-link detection, section targets, simple search discovery and a restricted inline PNG or separately approved small PNGs. Android Java handles the Activity, tabs, prompts, public HTTPS policy, platform TLS, optional encrypted sessions and bitmap presentation. A small C bridge carries bounded commands over JNI. There is no WebView or remote image service.
 
@@ -77,3 +77,7 @@ Upstream notices reproduce the original relative paths. Some paths refer to pack
 ## Grouping tabs
 
 Open **Tabs → Manage tab groups** to create a name for the current tab, move it to an existing group or edit its current group. The list puts tabs from the same group together. Ungrouping leaves every tab open. [Storage limits and migration](docs/TAB-GROUPS.md) describe when names can survive a restart.
+
+## Article scrolling and storage
+
+The app can [reuse rendered rows](docs/ARTICLE-SCROLL.md) while scrolling some plain, unstyled articles. Fractional display scaling still uses direct painting. The optional encrypted cache enforces [per-origin limits](docs/ORIGIN-QUOTA.md) and restricts each replacement to [the authorized URL](docs/RECOVERY-BOUNDARY.md). Test on disposable profiles. Storage, performance and recovery still need physical device testing.

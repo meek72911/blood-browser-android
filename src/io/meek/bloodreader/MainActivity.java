@@ -52,7 +52,7 @@ public final class MainActivity extends Activity {
         waiting=false;ui.removeCallbacks(watchdog);
         status.setText(reason);
         if(replacementFrame<0)return;
-        // Live pages use exactly one bitmap. Its content may now disagree with
+        // Replacements use exactly one bitmap. Its content may now disagree with
         // the retained DOM. Retire it before permitting any later interactions.
         while(cacheCount>0)removeTile(cacheCount-1);
         frame=null;visibleY=-1;rebuildCoverage();viewport.invalidate();
@@ -185,10 +185,11 @@ public final class MainActivity extends Activity {
             return bmp;
         }catch(Exception|OutOfMemoryError ex){if(bmp!=null)bmp.recycle();throw ex;}finally{SharedMemory.unmap(raw);}
     }
-    private final Runnable watchdog=()->{waiting=false;pending=0;remote=null;if(replacementFrame>=0)clearFrame();status.setText("Renderer timed out. Reload to reconnect.");if(bound){unbindService(this.connection);bound=false;}};
+    private ArticleTiles article;
+    private final Runnable watchdog=()->{waiting=false;pending=0;remote=null;if(replacementFrame>=0||article!=null)clearFrame();status.setText("Renderer timed out. Reload to reconnect.");if(bound){unbindService(this.connection);bound=false;}};
     private final ServiceConnection connection=new ServiceConnection(){
-        public void onServiceConnected(ComponentName name,IBinder service){if(closed)return;if(service==null){onNullBinding(name);return;}ui.removeCallbacks(watchdog);remote=new Messenger(service);waiting=false;requestIfNeeded(true,0);}
-        public void onServiceDisconnected(ComponentName name){closeSearch();if(loadingImage){cancelFetch();updateChrome();}buttonListener=null;remote=null;waiting=false;pending=0;if(replacementFrame>=0)clearFrame();ui.removeCallbacks(watchdog);status.setText("Renderer stopped. Reload to reconnect.");if(bound){unbindService(this);bound=false;}}
+        public void onServiceConnected(ComponentName name,IBinder service){if(closed)return;if(service==null){onNullBinding(name);return;}ui.removeCallbacks(watchdog);remote=new Messenger(service);waiting=false;if(article!=null)clearFrame();requestIfNeeded(true,0);}
+        public void onServiceDisconnected(ComponentName name){closeSearch();if(loadingImage){cancelFetch();updateChrome();}buttonListener=null;remote=null;waiting=false;pending=0;if(replacementFrame>=0||article!=null)clearFrame();ui.removeCallbacks(watchdog);status.setText("Renderer stopped. Reload to reconnect.");if(bound){unbindService(this);bound=false;}}
         public void onBindingDied(ComponentName name){onServiceDisconnected(name);}
         public void onNullBinding(ComponentName name){onServiceDisconnected(name);status.setText("Renderer failed to bind. Reload.");}
     };
@@ -846,7 +847,7 @@ public final class MainActivity extends Activity {
         if(pendingSubmit!=null)b.putBoolean(RenderService.TRY_SUBMIT,true);
         Message m=Message.obtain(null,requestedButton?RenderService.BUTTON:image?RenderService.IMAGE_REF:form?RenderService.SEARCH_FORM:RenderService.HIT);m.setData(b);m.replyTo=receiver;
         try{remote.send(m);ui.removeCallbacks(watchdog);ui.postDelayed(watchdog,15000);}
-        catch(RemoteException ex){waiting=false;remote=null;if(replacementFrame>=0)clearFrame();status.setText("Renderer disconnected. Reload.");}
+        catch(RemoteException ex){waiting=false;remote=null;if(replacementFrame>=0||article!=null)clearFrame();status.setText("Renderer disconnected. Reload.");}
     }
     private void receiveHit(Message m){
         if(closed||!waiting||pending!=hitRequest)return;
@@ -1437,13 +1438,33 @@ public final class MainActivity extends Activity {
     }
     private boolean isLocal(){return page<Pages.URLS.length;}
     private Messenger lastRenderer;
-    private boolean canStitch(){return isLocal()&&plan!=null&&plan.canPhaseCache();}
+    private boolean articleEligible(){
+        if(isLocal()||privateMode()||liveHtml==null||liveUrl==null||liveUrl.indexOf('?')>=0||
+            remote==null||replacementFrame>=0||plan==null||!plan.canPhaseCache()||plan.frameCap()!=3||
+            4L*plan.pxW*plan.pxH>ViewportPlan.CACHE_PIXELS||
+            viewport==null||!plan.fitsDisplay(viewport.getWidth(),viewport.getHeight()))return false;
+        BrowserState.Entry entry=browser.active().current();
+        return !entry.fromCache&&!entry.noStore&&entry.imageEligible&&entry.html==liveHtml&&liveUrl.equals(entry.url);
+    }
+    private boolean liveTiles(){
+        return article!=null&&articleEligible()&&remote==lastRenderer&&
+                article.current(epoch,remote,browser.active().current(),liveHtml);
+    }
+    private boolean movingArticle(){
+        return resumed&&liveCancel==null&&!pageCache.reserved()&&viewport.preview==1f&&
+                (viewport.flinging||(viewport.singleTouch&&viewport.moved));
+    }
+    private void singleFrame(){
+        while(cacheCount>1)removeTile(0);
+        rebuildCoverage();updateVisible();
+    }
+    private boolean canStitch(){return isLocal()?plan!=null&&plan.canPhaseCache():liveTiles();}
     private boolean phaseCache(){return canStitch()&&cacheCount>0;}
     private void updateVisible(){visibleY=frame==null||plan==null?-1:phaseCache()?coverage.nearest(desired):frame.start;}
     private void cancelRenderTick(){if(renderPosted&&viewport!=null){viewport.removeCallbacks(renderTick);renderPosted=false;}}
     private void scheduleLatest(){if(renderPosted){coalesced++;return;}renderPosted=true;viewport.postOnAnimation(renderTick);}
     private void clearFrame(){
-        revisionComplete();lastImageGrant=0;pendingSubmit=null;
+        article=null;revisionComplete();lastImageGrant=0;pendingSubmit=null;
         endSite();dismissValidation();
         if(runningValidation!=null||loadingImage){cancelFetch();updateChrome();}
         buttonListener=null;
@@ -1460,14 +1481,23 @@ public final class MainActivity extends Activity {
     private void rebuildCoverage(){coverage.rebuild(cacheCount,cacheCount>0?cache[0].start:0,cacheCount>1?cache[1].start:0,cacheCount>2?cache[2].start:0,plan==null?0:plan.cssH,pageHeight,canStitch()?plan.phaseStep()*2:0);}
     private void insertFrame(Frame newFrame){
         newFrame.map.prepareToDraw();
-        boolean join=canStitch();
+        boolean join=canStitch()&&(isLocal()||movingArticle()||newFrame.start!=desired);
+        if(!isLocal()&&join&&frame!=null&&(newFrame.pageHeight!=frame.pageHeight||newFrame.epoch!=frame.epoch)){
+            article=null;join=false;
+        }
         if(!join)while(cacheCount>0)removeTile(cacheCount-1);
         for(int i=cacheCount-1;i>=0;i--)if(cache[i].start==newFrame.start)removeTile(i);
         int cap=join?plan.frameCap():1;
         while(cacheCount>=cap){int victim=0,far=-1;for(int i=0;i<cacheCount;i++){int dist=Math.abs(cache[i].start-desired);if(dist>far){far=dist;victim=i;}}removeTile(victim);}
         cache[cacheCount++]=newFrame;frame=newFrame;rebuildCoverage();
     }
-    private int nextStart(int direction){return coverage.request(desired,direction,canStitch());}
+    private int nextStart(int direction){
+        if(!isLocal()&&article!=null){
+            if(!liveTiles()){clearFrame();}
+            else return ArticleTiles.request(coverage,desired,direction,movingArticle());
+        }
+        return coverage.request(desired,direction,canStitch());
+    }
     private void requestIfNeeded(boolean force,int direction){requestViewport(direction,null,0,0,null);}
     // Internal adapter seam for a document-bound runtime. No JS engine or external message entry here.
     private boolean applyText(int version,Messenger owner,byte[] source,String id,String token,String text){
@@ -1494,6 +1524,12 @@ public final class MainActivity extends Activity {
         Bundle b=new Bundle();b.putInt(RenderService.GEN,req);b.putInt(RenderService.PAGE,page);b.putInt(RenderService.W,plan.cssW);b.putInt(RenderService.H,plan.cssH);b.putInt(RenderService.SCALE,plan.scaleQ);b.putInt(RenderService.Y,start);
         boolean open=lastRenderer!=remote||(frame==null&&!recovering);
         if(open&&recovering)revisionComplete();
+        // Discard joined tiles before any revision or renderer replacement.
+        if(payload!=null||open||recovering){
+            if(article!=null){article=null;singleFrame();}
+            if(open&&!recovering&&payload==null&&articleEligible()&&ArticleTiles.simple(liveHtml))
+                article=new ArticleTiles(epoch,remote,browser.active().current(),liveHtml);
+        }
         b.putBoolean(RenderService.OPEN,open);b.putInt(RenderService.DOC,epoch);
         if(open&&!isLocal()){if(liveHtml==null){waiting=false;status.setText("Page body no longer cached. Press Go or Reload to fetch it.");return;}b.putByteArray(RenderService.HTML,liveHtml);}
         int command=RenderService.RENDER;
@@ -1510,7 +1546,7 @@ public final class MainActivity extends Activity {
             }
         }
         Message msg=Message.obtain(null,command);msg.setData(b);msg.replyTo=receiver;
-        try{remote.send(msg);lastRenderer=remote;ui.removeCallbacks(watchdog);ui.postDelayed(watchdog,15000);}catch(RemoteException ex){waiting=false;remote=null;if(replacementFrame>=0)clearFrame();status.setText("Renderer disconnected. Reload.");}
+        try{remote.send(msg);lastRenderer=remote;ui.removeCallbacks(watchdog);ui.postDelayed(watchdog,15000);}catch(RemoteException ex){waiting=false;remote=null;if(replacementFrame>=0||article!=null)clearFrame();status.setText("Renderer disconnected. Reload.");}
     }
     private void showStatus(){
         if(frame==null){status.setText("Blood native · "+title()+" · rendering…");return;}
@@ -1619,6 +1655,11 @@ public final class MainActivity extends Activity {
             if(preview!=1f)c.restore();
             if(f.pageHeight>h){float bar=Math.max(dp(24),getHeight()*((float)h/f.pageHeight));float pos=(getHeight()-bar)*y/Math.max(1,f.pageHeight-h);paint.setColor(accent);c.drawRect(getWidth()-dp(4),pos,getWidth()-dp(1),pos+bar,paint);}
         }
+        private void settleArticle(){
+            if(article==null)return;
+            if(frame!=null&&frame.start==desired)singleFrame();
+            else requestIfNeeded(true,scrollDirection);
+        }
         void endMotion(){
             pressed=null;fling.forceFinished(true);flinging=false;singleTouch=false;preview=1f;
             if(velocity!=null){velocity.recycle();velocity=null;}
@@ -1651,7 +1692,7 @@ public final class MainActivity extends Activity {
         @Override public void computeScroll(){
             if(!flinging||closed)return;
             if(fling.computeScrollOffset()){moveTo(fling.getCurrY());postInvalidateOnAnimation();}
-            else{endMotion();persist();showStatus();}
+            else{endMotion();settleArticle();persist();showStatus();}
         }
         @Override public boolean onTouchEvent(MotionEvent e){
             final int action=e.getActionMasked();
@@ -1692,8 +1733,10 @@ public final class MainActivity extends Activity {
                 }
                 if(velocity!=null){velocity.recycle();velocity=null;}
                 if(action==MotionEvent.ACTION_UP)commitZoom();else{preview=1f;invalidate();}
-                cancelRenderTick();requestIfNeeded(true,scrollDirection);
-                if(!flinging){endMotion();persist();showStatus();}
+                cancelRenderTick();
+                if(!flinging&&article!=null)singleTouch=false;
+                requestIfNeeded(true,scrollDirection);
+                if(!flinging){endMotion();settleArticle();persist();showStatus();}
                 if(click){performClick();hitLink(e.getX(),e.getY());}
             }
             return true;
