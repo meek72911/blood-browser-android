@@ -14,7 +14,7 @@ The foreground Activity can enable this for one normal session. See [navigation]
 set -eo pipefail
 mkdir -p out/disk out/disk-api
 src=src/io/meek/bloodreader
-files=("$src"/{CacheOwner,CacheDisk,SecureHttps,DownloadTransfer,ImageRequest,RouteGate,NetworkDocument}.java)
+files=("$src"/{CacheOwner,CacheDisk,SecureHttps,DownloadTransfer,ImageRequest,RouteGate,NetworkDocument,FirstPartyTransport,FirstPartySession,StorageLifetime,SessionCookies}.java)
 java -jar "$ECJ" -proc:none -source 8 -target 8 -d out/disk \
     "${files[@]}" tests/{CacheOwnerTest,CacheDiskTest}.java
 java -Djava.io.tmpdir="$PWD/out" -cp out/disk io.meek.bloodreader.CacheDiskTest

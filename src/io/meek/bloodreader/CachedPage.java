@@ -9,9 +9,10 @@ final class CachedPage {
     final byte[] html;
     final String url;
     final Object recordIdentity;
-    final boolean noStore,imageAllowed,fromCache;
+    final boolean noStore,imageAllowed,fromCache,direct;
 
-    private CachedPage(byte[] html,String url,boolean noStore,boolean imageAllowed,Object recordIdentity){
+    private CachedPage(byte[] html,String url,boolean noStore,boolean imageAllowed,Object recordIdentity,boolean direct){
+        this.direct=direct;
         this.html=html;this.url=url;this.noStore=noStore;
         this.imageAllowed=imageAllowed;
         this.recordIdentity=recordIdentity;this.fromCache=recordIdentity!=null;
@@ -42,7 +43,7 @@ final class CachedPage {
             if(fresh!=null){
                 try{check(owner,cancel);}
                 catch(IOException stopped){Arrays.fill(fresh.html,(byte)0);throw stopped;}
-                return new CachedPage(fresh.html,initial,false,false,fresh.recordIdentity);
+                return new CachedPage(fresh.html,initial,false,false,fresh.recordIdentity,false);
             }
         }
         check(owner,cancel);
@@ -82,7 +83,7 @@ final class CachedPage {
                 }
                 boolean image=!ephemeral&&!query&&end.url.getRawQuery()==null&&!page.hasCsp&&
                     page.contentType.split(";",2)[0].trim().equalsIgnoreCase("text/html");
-                return new CachedPage(html,destination,ephemeral,image,null);
+                return new CachedPage(html,destination,ephemeral,image,null,page.direct&&image&&!redirected);
             }catch(IOException stopped){Arrays.fill(html,(byte)0);throw stopped;}
         }finally{if(ticket!=null)owner.cancel(ticket);}
     }

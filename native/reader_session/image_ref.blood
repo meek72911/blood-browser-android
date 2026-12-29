@@ -76,7 +76,9 @@ priv fn image_candidate(p:Page,node:base.NodeId) -> bool {
 }
 
 priv fn discover_images(p:Page,limit:u64,mut found:Vec<base.NodeId>) -> bool {
-    if p.resource_blocked || !p.images.items.is_empty() {return false}
+    if p.resource_blocked || p.images.items.len()>=4 ||
+       (!p.images.items.is_empty() && p.approved_bytes==0) ||
+       p.approved_bytes>12288-45 || p.approved_pixels>=16384 {return false}
     let d:view dom.Document=p.doc
     let n=d.next_in(d.root,d.root)
     while n.is_some() {
@@ -103,7 +105,7 @@ priv fn discover_images(p:Page,limit:u64,mut found:Vec<base.NodeId>) -> bool {
 }
 
 priv fn image_reference(mut p:Page,mut out:[u8]) -> i32 {
-    if p.review_seq!=0 {return 0}
+    if p.review_seq!=0 || !p.images.items.is_empty() {return 0}
     let nodes:Vec<base.NodeId> = []
     if !discover_images(p,1,mut nodes) || nodes.is_empty() {return 0}
     let found=nodes[0]
@@ -131,13 +133,25 @@ pub fn Session.image_ref(mut s:Session,generation:u64,mut out:[u8]) -> i32 {
 
 // The prepared document and styles cannot change between reference and delivery.
 // The caller binds the fetched bytes to the confirmed generation and URL.
-priv fn insert_picture(mut p:Page,bytes:[u8]) -> i32 {
-    if p.selected_image.is_none() || p.resource_blocked || !p.images.items.is_empty() {return -1}
-    let .Some(pic)=capped_png(bytes) else {return -1}
+priv fn insert_picture(mut p:Page,bytes:[u8],more:bool=false) -> i32 {
     let node=p.selected_image
+    if node.is_none() || p.resource_blocked || p.images.items.len()>=4 ||
+       (!p.images.items.is_empty() && (!more || p.approved_bytes==0)) ||
+       p.images.by_node.lookup(node.ix) is .Some(_) {return -1}
+    // Check the aggregate budget before decoder allocation, never after retaining new pixels.
+    if bytes.len()<45 || bytes.len()>12288-p.approved_bytes {return -1}
+    let w=std.bytes.load_u32_be(bytes,16)
+    let h=std.bytes.load_u32_be(bytes,20)
+    let pixels=w.to_u64()*h.to_u64()
+    if pixels==0 || pixels>16384-p.approved_pixels {return -1}
+    let .Some(pic)=capped_png(bytes) else {return -1}
+    let natural=pic.natural()
+    if natural.w!=w.to_f32() || natural.h!=h.to_f32() {return -1}
     let _=p.images.add_node(node,move pic)
     p.selected_image=base.NO_NODE
-    p.resource_blocked=true
+    p.approved_bytes+=bytes.len()
+    p.approved_pixels+=pixels
+    p.resource_blocked=!more
     p.frame_seq=0
     p.cache.forget_scene()
     0
@@ -159,38 +173,45 @@ pub fn Session.insert_image(mut s:Session,generation:u64,bytes:[u8]) -> i32 {
 
 // The native owner retains node identities, never request URLs or transport handles.
 // The host must independently validate every slot before presenting it for consent.
-priv fn list_images(mut p:Page,seq:u64,mut out:[u8],mut sizes:[u32]) -> i32 {
+priv fn list_images(mut p:Page,seq:u64,mut out:[u8],mut sizes:[u32],more:bool) -> i32 {
     p.review_seq=0
     p.review_nodes.clear()
     p.selected_image=base.NO_NODE
+    p.review_more=false
     for i in 0..4 {sizes[i]=0}
+    if !more && !p.images.items.is_empty() {return 0}
     let nodes:Vec<base.NodeId> = []
     if !discover_images(p,4,mut nodes) {return 0}
     let offset=0u64
+    let consumed=0u64
+    let remaining:Vec<base.NodeId> = []
+    // Always cap the original prefix, even when registered nodes are skipped.
     for i in 0..nodes.len() {
-        let .Some(src)=p.doc.attr(nodes[i],base.atom.SRC) else {return -1}
-        if src.len()>2048-offset {break}
+        let node=nodes[i]
+        let .Some(src)=p.doc.attr(node,base.atom.SRC) else {return -1}
+        if src.len()>2048-consumed {break}
+        consumed+=src.len()
+        if p.images.by_node.lookup(node.ix) is .Some(_) {continue}
         for j in 0..src.len() {out[offset+j]=src.byte(j)}
-        sizes[i]=src.len().to_u32()
+        sizes[remaining.len()]=src.len().to_u32()
+        remaining.push(node)
         offset+=src.len()
     }
     if offset==0 {return 0}
-    for i in 0..nodes.len() {
-        if sizes[i]==0 {break}
-        p.review_nodes.push(nodes[i])
-    }
+    p.review_nodes=move remaining
     p.review_seq=seq
+    p.review_more=more
     offset.to_i32()
 }
 
-pub fn Session.image_list(mut s:Session,generation:u64,seq:u64,mut out:[u8],mut sizes:[u32]) -> i32 {
+pub fn Session.image_list(mut s:Session,generation:u64,seq:u64,mut out:[u8],mut sizes:[u32],more:bool=false) -> i32 {
     if generation==0 || generation!=s.active {return -2}
     if seq==0 || out.len()<2048 || sizes.len()<4 {return -1}
     let owned=std.mem.replace(mut s.page,Option<Page>.None)
     match move owned {
         .None => -2
         .Some(p) => {
-            let result=list_images(mut p,seq,mut out,mut sizes)
+            let result=list_images(mut p,seq,mut out,mut sizes,more)
             s.page=.Some(move p)
             result
         }
@@ -202,13 +223,15 @@ priv fn finish_review(mut p:Page,ticket:u64,slot:u32,bytes:[u8]) -> i32 {
     if slot.to_u64()>p.review_nodes.len() {return -1}
     // Consume the ticket even if a submitted PNG fails the decoder.
     p.review_seq=0
+    let more=p.review_more
+    p.review_more=false
     if slot==0 {
         p.review_nodes.clear()
         return 0
     }
     p.selected_image=p.review_nodes[slot-1]
     p.review_nodes.clear()
-    let result=insert_picture(mut p,bytes)
+    let result=insert_picture(mut p,bytes,more)
     p.selected_image=base.NO_NODE
     result
 }

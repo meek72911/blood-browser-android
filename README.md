@@ -1,18 +1,18 @@
 # Blood Browser for Android
 
-This is an experimental ARM64 browser for small, public static documents. It is a source snapshot of Android 0.9.2. **Do not use it for accounts, secrets or everyday browsing.** It has no page JavaScript, general form support, general remote subresource loader, cookies, durable HTTP cache, media playback, background download manager or third-party extensions. Public Android browsing and device frame pacing have yet to be verified.
+This is an experimental ARM64 browser for small, public static documents. It is a source snapshot of Android 0.9.3. **Do not use it for accounts, secrets or everyday browsing.** It has no page JavaScript, general form support, general remote subresource loader, general cookie support, durable HTTP cache, media playback, background download manager or third-party extensions. Public Android browsing and device frame pacing have yet to be verified.
 
-The isolated rendering service uses Blood for HTML, CSS, layout, font shaping, retained scene painting, text-link detection, section targets, simple search discovery and one restricted inline or manually requested PNG per document. Android Java handles the Activity, tabs, prompts, public HTTPS policy, platform TLS, optional encrypted sessions and bitmap presentation. A small C bridge carries bounded commands over JNI. There is no WebView or remote image service.
+The isolated rendering service uses Blood for HTML, CSS, layout, font shaping, retained scene painting, text-link detection, section targets, simple search discovery and a restricted inline PNG or separately approved small PNGs. Android Java handles the Activity, tabs, prompts, public HTTPS policy, platform TLS, optional encrypted sessions and bitmap presentation. A small C bridge carries bounded commands over JNI. There is no WebView or remote image service.
 
 ## Using this build
 
 Enter a public HTTPS URL or search words in the address bar. Only a narrow URL subset and up to 64 KiB of UTF-8 HTML or plain text are supported. Search may encounter challenges. Review the destination before opening text links. The overflow menu can submit certain one-field GET searches. Query text is visible in the address. Private tabs cannot prevent network observers or keyboard software from seeing data.
 
-The **Load page image** menu item checks for a small, fixed-size PNG on the current HTTPS origin. Review the address before sending a request. The parser accepts only a limited static HTML subset. Private, no-store, query-bearing and CSP-restricted pages are excluded. No automatic image loading. See [the image protocol](docs/IMAGE-REF.md).
+The **Load page image** menu item checks for a small, fixed-size PNG on the current HTTPS origin. Review the address before sending a request. The parser accepts only a limited static HTML subset. Private, no-store, query-bearing and CSP-restricted pages are excluded. No automatic image loading. See [image approval and replacement](docs/IMAGE-CHOICE.md).
 
 On eligible pages **Downloads** lists same-origin links without queries, including explicit download links. Review the full path before making a request. Only one public, anonymous foreground transfer up to 32 MiB is supported. Pause and resume require a compatible server. Changing tabs or leaving the app can discard the job. The private temporary file is unlinked before data arrives but its bytes are unencrypted. Pick a trusted destination and a name ending in .bin. A SHA-256 readback comparison detects copy errors. It cannot establish that a file is safe. A provider error may leave an incomplete file. No automatic opening. The transport, file picker and upgrade behavior still need physical testing.
 
-The retained renderer can now apply bounded text and class changes. The Android command path has no public script injection API and no page runtime. The [native update test](docs/DOM-UPDATE.md) uses synthetic commands. Cookies and CSP provenance diagnostics are disconnected from browsing.
+The retained renderer can now apply bounded text and class changes. The Android command path has no public script injection API and no page runtime. The [native update test](docs/DOM-UPDATE.md) uses synthetic commands. Ordinary navigation remains anonymous. The only cookie-capable feature is the explicitly reviewed temporary reader. CSP diagnostics remain separate.
 
 ## Foreground page cache
 
@@ -62,8 +62,14 @@ The Unicode fallback includes Noto Sans Devanagari Regular 2.001 from Debian fon
 
 Historical comparison helpers under tests/*.py and native/verified-header/reader-scaled-android.h refer to a legacy scaled renderer. Its binary is excluded. Leave HOST_RENDER_SO unset for the current source build. The retained path uses session.h and the separate JNI tests above.
 
-## Image selection in 0.9.2
+## Image selection in 0.9.3
 
-The retained renderer can return up to four fixed-size image references for review. The Android browser process filters candidates by their declaration, origin and privacy settings. When more than one qualifies, select one, review its full URL, then choose **Load image** or **Cancel**. Only one small PNG can be inserted. The transfer is limited to 12 KiB. A foreign first entry no longer prevents selection of a later eligible one. A page can still be rejected in full. See [review protocol and tests](docs/IMAGE-CHOICE.md).
+The retained renderer can return up to four fixed-size image references for review. The Android browser process filters candidates by their declaration, origin and privacy settings. When more than one qualifies, select one, review its full URL, then choose **Load image** or **Cancel**. A live document can make up to four explicitly confirmed attempts, including failures. Its accepted PNG payloads together must fit 12 KiB and 16,384 decoded pixels. A foreign first entry no longer prevents selection of a later eligible one. A page can still be rejected in full. See [review protocol and tests](docs/IMAGE-CHOICE.md).
 
 Hit testing also handles a narrow class of nonpainting overlays that cannot intercept touches. General stacking, transforms, dynamic style and JavaScript remain unsupported. The Android libraries were cross-compiled. Host tests use Linux JNI. No performance claim is made for a physical screen.
+
+## Temporary site session
+
+In a normal tab with the encrypted cache off, enter an eligible public HTTPS address directly and choose **Temporary site session**. The separate plain-text panel can use a restricted set of first-party session cookies. Confirm every request, including reloads. Leaving the Activity ends the session. No account login, password entry, persistent sign-in or tracking protection guarantee. See [conditions, tests and limitations](docs/TEMPORARY-SESSION.md).
+
+Upstream notices reproduce the original relative paths. Some paths refer to packages or corpora omitted from this snapshot. See the included font, AVIF and Blood notices under [notices](notices/).

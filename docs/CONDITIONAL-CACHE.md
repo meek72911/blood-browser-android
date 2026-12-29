@@ -33,12 +33,12 @@ An exact legacy, enforcing or report-only policy field (including underscore ali
 ~~~bash
 set -eo pipefail
 mkdir -p out/host evidence
-(java -jar "$ECJ" -proc:none -source 8 -target 8 -d out/host src/io/meek/bloodreader/{CacheOwner,CacheDisk,SecureHttps,DownloadTransfer,RouteGate,ImageRequest,NetworkDocument}.java tests/{ConditionalCacheTest,CacheOwnerTest,CacheDiskTest,ResponsePolicyTest,DownloadTransferTest,ImageRequestTest,NoStoreHeaderTest,SecureHttpsTest}.java
+(java -jar "$ECJ" -proc:none -source 8 -target 8 -d out/host src/io/meek/bloodreader/{CacheOwner,CacheDisk,SecureHttps,DownloadTransfer,RouteGate,ImageRequest,NetworkDocument,FirstPartyTransport,FirstPartySession,StorageLifetime,SessionCookies}.java tests/{ConditionalCacheTest,CacheOwnerTest,CacheDiskTest,ResponsePolicyTest,DownloadTransferTest,ImageRequestTest,NoStoreHeaderTest,SecureHttpsTest,FirstPartyTransport,FirstPartySession,StorageLifetime,CacheDisk,CacheOwner,NetworkDocument,SessionCookies}.java
 for t in ConditionalCacheTest CacheOwnerTest CacheDiskTest ResponsePolicyTest DownloadTransferTest ImageRequestTest NoStoreHeaderTest SecureHttpsTest; do
  java -Xmx16m -Djava.io.tmpdir="$PWD/out" -cp out/host io.meek.bloodreader.$t
 done) 2>&1 | tee evidence/conditional.log
 set -eo pipefail
 mkdir -p out/api evidence
-java -jar "$ECJ" -proc:none -source 8 -target 8 -bootclasspath "$ANDROID_JAR:$TOOLS/core-lambda-stubs.jar" -d out/api src/io/meek/bloodreader/{CacheOwner,SecureHttps,DownloadTransfer,RouteGate,ImageRequest,NetworkDocument}.java
+java -jar "$ECJ" -proc:none -source 8 -target 8 -bootclasspath "$ANDROID_JAR:$TOOLS/core-lambda-stubs.jar" -d out/api src/io/meek/bloodreader/{CacheOwner,SecureHttps,DownloadTransfer,RouteGate,ImageRequest,NetworkDocument,FirstPartyTransport,FirstPartySession,StorageLifetime,CacheDisk,SessionCookies}.java
 echo "PASS API 36 compile only" | tee evidence/conditional-api.log
 ~~~

@@ -14,12 +14,12 @@ Use `CachedPage.load(owner, route, forceReload, sensitive, cancel)` off the UI t
 ~~~bash
 set -eo pipefail
 mkdir -p out/host evidence
-(java -jar "$ECJ" -proc:none -source 8 -target 8 -d out/host src/io/meek/bloodreader/{CachedPage,CacheOwner,CacheDisk,SecureHttps,DownloadTransfer,RouteGate,ImageRequest,NetworkDocument}.java tests/{CachedPageTest,ConditionalCacheTest,CacheOwnerTest,CacheDiskTest,ResponsePolicyTest,DownloadTransferTest,ImageRequestTest,NoStoreHeaderTest,SecureHttpsTest}.java
+(java -jar "$ECJ" -proc:none -source 8 -target 8 -d out/host src/io/meek/bloodreader/{CachedPage,CacheOwner,CacheDisk,SecureHttps,DownloadTransfer,RouteGate,ImageRequest,NetworkDocument,FirstPartyTransport,FirstPartySession,StorageLifetime,SessionCookies}.java tests/{CachedPageTest,ConditionalCacheTest,CacheOwnerTest,CacheDiskTest,ResponsePolicyTest,DownloadTransferTest,ImageRequestTest,NoStoreHeaderTest,SecureHttpsTest,FirstPartyTransport,FirstPartySession,StorageLifetime,CacheDisk,CacheOwner,NetworkDocument,SessionCookies}.java
 for t in CachedPageTest ConditionalCacheTest CacheOwnerTest CacheDiskTest ResponsePolicyTest DownloadTransferTest ImageRequestTest NoStoreHeaderTest SecureHttpsTest; do
  java -Xmx16m -Djava.io.tmpdir="$PWD/out" -cp out/host io.meek.bloodreader.$t
 done) 2>&1 | tee evidence/cached-page.log
 set -eo pipefail
 mkdir -p out/api evidence
-java -jar "$ECJ" -proc:none -source 8 -target 8 -bootclasspath "$ANDROID_JAR:$TOOLS/core-lambda-stubs.jar" -d out/api src/io/meek/bloodreader/{CachedPage,CacheOwner,SecureHttps,DownloadTransfer,RouteGate,ImageRequest,NetworkDocument}.java
+java -jar "$ECJ" -proc:none -source 8 -target 8 -bootclasspath "$ANDROID_JAR:$TOOLS/core-lambda-stubs.jar" -d out/api src/io/meek/bloodreader/{CachedPage,CacheOwner,SecureHttps,DownloadTransfer,RouteGate,ImageRequest,NetworkDocument,FirstPartyTransport,FirstPartySession,StorageLifetime,CacheDisk,SessionCookies}.java
 echo "PASS API 36 compile only" | tee evidence/cached-page-api.log
 ~~~

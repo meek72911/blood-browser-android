@@ -50,7 +50,7 @@ final class SessionCookies implements AutoCloseable {
         long w,e;
         try{w=wallClock.getAsLong();e=elapsedClock.getAsLong();}
         catch(RuntimeException failure){close();return false;}
-        if(w<=0||e<0||w<wall||e<elapsed||w>Long.MAX_VALUE-MAX_AGE_MS||e>Long.MAX_VALUE-MAX_AGE_MS){
+        if(closed||w<=0||e<0||w<wall||e<elapsed||w>Long.MAX_VALUE-MAX_AGE_MS||e>Long.MAX_VALUE-MAX_AGE_MS){
             close();return false;
         }
         wall=w;elapsed=e;
@@ -94,7 +94,7 @@ final class SessionCookies implements AutoCloseable {
     /** One-shot Cookie field value, without field name or CRLF. Null means no field.
      * Caller owns and should erase the returned buffer immediately after use. */
     synchronized byte[] headerForNetwork(Request r){
-        if(r==null||r!=active||r.issued||!prune())return null;
+        if(r==null||r!=active||r.issued||!prune()||active!=r)return null;
         r.issued=true;
         List<Cookie> result=new ArrayList<>();
         int size=0;
@@ -121,7 +121,7 @@ final class SessionCookies implements AutoCloseable {
      * Refuse redirects, non-200 responses and any inherited or final privacy restriction. */
     synchronized boolean acceptFromNetwork(Request r,int status,boolean sensitive,byte[] field){
         if(r==null||r!=active||!r.issued)return false;
-        if(status!=200||sensitive||++r.fields>PER_ORIGIN||!prune()){active=null;return false;}
+        if(status!=200||sensitive||++r.fields>PER_ORIGIN||!prune()||active!=r){active=null;return false;}
         if(field==null||field.length==0||field.length>MAX_LINE)return false;
         int eq=-1,semi=-1;
         for(int i=0;i<field.length;i++){
@@ -189,6 +189,8 @@ final class SessionCookies implements AutoCloseable {
         jar.add(new Cookie(r,path,name,Arrays.copyOfRange(field,eq+1,semi),wall+ttl,elapsed+ttl));
         return true;
     }
+    // A missing header is legitimate only when the jar actually issued this request.
+    synchronized boolean issued(Request r){return !closed&&r!=null&&active==r&&r.issued;}
     synchronized void end(Request r){if(active==r)active=null;}
     synchronized boolean clearOrigin(Profile p,RouteGate.Approved site){
         if(p!=profile||closed)return false;

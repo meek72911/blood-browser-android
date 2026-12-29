@@ -15,7 +15,7 @@ set -e
 out=$(mktemp -d)
 src=src/io/meek/bloodreader
 java -jar "$ECJ" -proc:none -source 8 -target 8 -d "$out" \
-  "$src"/{CacheOwner,SecureHttps,DownloadTransfer,ImageRequest,RouteGate,NetworkDocument}.java tests/{CacheOwnerTest,ResponsePolicyTest}.java
+  "$src"/{CacheOwner,SecureHttps,DownloadTransfer,ImageRequest,RouteGate,NetworkDocument,FirstPartyTransport,FirstPartySession,StorageLifetime,CacheDisk,SessionCookies}.java tests/{CacheOwnerTest,ResponsePolicyTest}.java
 java -cp "$out" io.meek.bloodreader.CacheOwnerTest
 java -cp "$out" io.meek.bloodreader.ResponsePolicyTest
 ~~~

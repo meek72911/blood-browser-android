@@ -9,6 +9,7 @@ import java.util.concurrent.*;
 /** One isolated process, one Blood session, one accepted viewport at a time. */
 public final class RenderService extends Service {
     static final int RENDER=1, FRAME=2, DISCARD=3, HIT=4, HIT_RESULT=5, SEARCH_FORM=6, IMAGE_REF=7, IMAGE_SET=8, TEXT_UPDATE=9, BUTTON=10, IMAGE_CANCEL=11;
+    static final String RETAINED="retained-seq";
     static final String SLOT="image-slot",TICKET="image-ticket",SIZES="image-sizes";
     static final String PAINT_SEQ="paint-seq",BUTTON_ID="button-id";
     static final String ID_LENGTH="id-length",CLASS_LENGTH="class-length";
@@ -29,7 +30,7 @@ public final class RenderService extends Service {
         final int slot;
         long ticket;
         int[] lengths;
-        long paintSeq;
+        long paintSeq,retainedSeq;
         final int idLen,classLen;
         int actionBytes=-1,nameBytes=-1;
         final int tapX,tapY;
@@ -52,7 +53,7 @@ public final class RenderService extends Service {
         boolean valid(){
             if(doc<=0||gen<=0||page<0||page>Pages.URLS.length||w<1||w>1080||h<1||h>1920||
                     q<4||q>16||y<0||y>16384||(long)pw*ph>ViewportPlan.MAX_PIXELS)return false;
-            if(button?paintSeq<=0:paintSeq!=0)return false;
+            if((hit||imageSet||textUpdate)?paintSeq<=0:paintSeq!=0)return false;
             if(imageSet?(slot<1||slot>4||ticket<=0):(slot!=0||ticket!=0))return false;
             if(textUpdate)return !open&&page==Pages.URLS.length&&tapX==-1&&tapY==-1&&html!=null&&
                 idLen>=1&&idLen<=64&&classLen>=0&&classLen<=64&&html.length>=idLen+classLen&&
@@ -83,6 +84,7 @@ public final class RenderService extends Service {
             Bundle b=new Bundle();
             b.putInt(GEN,gen);
             if(error!=null)b.putString(ERR,error);
+            if(retainedSeq>0)b.putLong(RETAINED,retainedSeq);
             if(mem!=null){
                 b.putLong(PAINT_SEQ,paintSeq);b.putInt(PXW,pw);b.putInt(PXH,ph);b.putLong(WORK_MS,elapsed);
                 b.putInt(HEIGHT,meta[0]);b.putInt(Y,meta[1]);b.putParcelable(MEM,mem);
@@ -146,19 +148,20 @@ public final class RenderService extends Service {
                 begin=SystemClock.elapsedRealtime();
                 opening=current.open;
                 if(current.hit){
-                    if(!current.matches(active)||current.y!=active.paintedY||(current.button&&current.paintSeq!=active.paintSeq)){
+                    if(!current.matches(active)||current.y!=active.paintedY||current.paintSeq!=active.paintSeq){
                         finishHit(null);
                         continue;
                     }
                     active.lastAccepted=current.gen;
-                    fields[0]=1;fields[1]=current.button?12:current.image?13:current.form?8:6;fields[2]=generation;fields[3]=++sequence;
+                    fields[0]=1;fields[1]=current.button?12:current.image?15:current.form?8:6;fields[2]=generation;fields[3]=++sequence;
                     if(current.image||current.form)return EMPTY;
                     if(current.button)fields[6]=current.paintSeq;
                     fields[4]=current.tapX;fields[5]=current.tapY;fields[7]=current.y;
                     return EMPTY;
                 }
                 if(opening){active=null;generation++;}
-                else if(!current.matches(active)){
+                else if(!current.matches(active)||((current.imageSet||current.textUpdate)&&
+                        (current.paintSeq!=active.paintSeq||current.y!=active.paintedY))){
                     if(!current.imageSet&&!current.textUpdate)throw new IllegalStateException("Stale page");
                     Request stale=current;current=null;stale.deadline.cancel(false);busy=false;
                     stale.reply("Stale document.",null,null,0);continue;
@@ -278,6 +281,8 @@ public final class RenderService extends Service {
                 if(rc>0||(rc< -2&&!(current.textUpdate&&rc== -4))||mem!=null)throw new IllegalStateException("Invalid update response");
                 if(rc==0)return; // PAINT the same retained document on the next iteration.
                 active.lastAccepted=current.gen;
+                // A checked mutation rejection is the only branch that certifies old pixels.
+                current.retainedSeq=active.paintSeq;
                 Request rejected=current;current=null;
                 rejected.deadline.cancel(false);busy=false;
                 rejected.reply(rejected.textUpdate?"Update rejected. Page retained.":"Image unsupported. Page retained.",null,null,0);

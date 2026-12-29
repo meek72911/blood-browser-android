@@ -10,7 +10,7 @@ BLOOD_RENDER="${BLOOD_RENDER:-$PARENT/browser-native-render}"
 mkdir -p out
 # Keep previous builds separate so stale classes or signed outputs cannot pass a fresh build.
 archive=$(mktemp -d out/prior.XXXXXXXX)
-for item in classes dex testclasses native license-assets BloodReader-0.9.2-web-alpha.apk aligned.apk; do
+for item in classes dex testclasses native license-assets BloodReader-0.9.3-web-alpha.apk aligned.apk; do
  if [[ -e out/$item ]]; then mv "out/$item" "$archive/"; fi
 done
 mkdir -p out/{classes,dex,testclasses,native}

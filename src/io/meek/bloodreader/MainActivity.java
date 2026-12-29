@@ -31,8 +31,60 @@ public final class MainActivity extends Activity {
     private int tapToken,hitToken,hitRequest,hitNavigation;
     private boolean requestedForm,requestedImage,protectRequest,loadingImage;
     private int replacementFrame=-1,layoutFrame=-1;
+    private long priorPaint;
+    private static final int IMAGE_ATTEMPTS=4;
+    // Each confirmed attempt reserves one entire bounded response before dispatch,
+    // even on timeout, cancellation, rejected execution or invalid bytes. Identity
+    // follows the in-memory document across tab switches without keeping it alive.
+    private final java.util.WeakHashMap<byte[],Integer> imageAttempts=new java.util.WeakHashMap<>();
+    private long lastImageGrant;
+    private int attemptsUsed(){
+        Integer value=imageAttempts.get(liveHtml);
+        return value==null?0:value;
+    }
+    private boolean canReviewImage(){return imagePage()&&attemptsUsed()<IMAGE_ATTEMPTS;}
+    private void revisionComplete(){
+        replacementFrame=layoutFrame=-1;
+        priorPaint=0;
+    }
+    private void failedFrame(int gen,String reason){
+        if(closed||gen!=pending||pendingEpoch!=epoch)return;
+        waiting=false;ui.removeCallbacks(watchdog);
+        status.setText(reason);
+        if(replacementFrame<0)return;
+        // Live pages use exactly one bitmap. Its content may now disagree with
+        // the retained DOM. Retire it before permitting any later interactions.
+        while(cacheCount>0)removeTile(cacheCount-1);
+        frame=null;visibleY=-1;rebuildCoverage();viewport.invalidate();
+        // One PAINT-only recovery for a failed mutation reply. Never resubmit
+        // the PNG or text, and never repeat after failure of the retry itself.
+        if(gen==replacementFrame&&remote!=null&&remote==lastRenderer&&!decodeOutstanding)
+            requestIfNeeded(true,scrollDirection);
+    }
     private DownloadPanel downloads;
     private PageCache pageCache;
+    private SitePanel site;
+    private byte[] directDocument;
+    private int addressEpoch;
+    private void endSite(){if(site!=null){site.close();site=null;}}
+    private boolean canReviewSite(BrowserState.Entry entry,int version){
+        return resumed&&!closed&&!isFinishing()&&!restoring&&!privateMode()&&!isLocal()&&
+            entry==browser.active().current()&&version==epoch&&!entry.noStore&&!entry.fromCache&&
+            entry.html!=null&&entry.html==directDocument&&entry.html==liveHtml&&entry.url.equals(liveUrl)&&
+            liveCancel==null&&!downloads.active()&&exporting==null&&replacementFrame<0&&
+            imageReview==null&&searchDialog==null&&!loadingImage&&(!waiting||pending!=hitRequest);
+    }
+    private void reviewSite(BrowserState.Entry entry,int version){
+        if(!canReviewSite(entry,version)||!pageCache.available())return;
+        final RouteGate.Approved approved;
+        try{approved=RouteGate.approveUrl(liveUrl);}catch(java.io.IOException denied){return;}
+        final int navigation=liveRequest;
+        // Retire asynchronous replies from the original anonymous document.
+        tapToken++;buttonListener=null;endSite();
+        site=new SitePanel(this,pageCache,status::setText);
+        site.start(approved,new Object(),()->canReviewSite(entry,version)&&navigation==liveRequest&&
+            !TrackerBlocker.blocks(filterState(),approved.url));
+    }
     private android.app.AlertDialog searchDialog;
     private void closeSearch(){
         if(imageReview!=null)imageReview.abandon();
@@ -56,7 +108,7 @@ public final class MainActivity extends Activity {
     private final Choreographer.FrameCallback gestureFrame=new Choreographer.FrameCallback(){@Override public void doFrame(long frameTimeNanos){if(!gestureRunning||closed)return;if(lastVsync>0)gestureTiming.record(frameTimeNanos-lastVsync,0);lastVsync=frameTimeNanos;Choreographer.getInstance().postFrameCallback(this);}};
     private long sentAt,workerMs,totalMs,decodeMs;
     private boolean pixelProbeDone,rawPixelCopy;
-    private AutoCompleteTextView address;private TextView status;private Button back,next,tabsButton;private Viewport viewport;
+    private ManualAddress address;private TextView status;private Button back,next,tabsButton;private Viewport viewport;
     private static final class Frame {
         final Bitmap map;final ViewportPlan plan;final int start,pageHeight,epoch;
         final long sequence;
@@ -74,13 +126,21 @@ public final class MainActivity extends Activity {
                 final int e=pendingEpoch;final ViewportPlan p=pendingPlan;
                 String error=d.getString(RenderService.ERR);
                 
-                if(error!=null||mem==null){waiting=false;ui.removeCallbacks(watchdog);status.setText(error==null?"Empty Blood frame. Reload.":error);return;}
+                if(error!=null||mem==null){
+                    if(gen==replacementFrame&&error!=null&&mem==null&&frame!=null&&priorPaint>0&&
+                            d.getLong(RenderService.RETAINED,0)==priorPaint&&frame.sequence==priorPaint)
+                        revisionComplete();
+                    failedFrame(gen,error==null?"Empty Blood frame. Reload.":error);return;
+                }
                 int w=d.getInt(RenderService.PXW),h=d.getInt(RenderService.PXH),ph=d.getInt(RenderService.HEIGHT),start=d.getInt(RenderService.Y);
                 if(p==null||w!=p.pxW||h!=p.pxH||ph<p.cssH||ph>16384||start<0||start>Math.max(0,ph-p.cssH)||mem.getSize()!=(long)w*h*4){
-                    waiting=false;ui.removeCallbacks(watchdog);status.setText("Invalid Blood frame. Reload.");return;
+                    failedFrame(gen,"Invalid Blood frame. Reload.");return;
                 }
                 if(decodeOutstanding){waiting=false;ui.removeCallbacks(watchdog);status.setText("Previous bitmap decode still finishing. Reload if needed.");return;}
                 final long work=d.getLong(RenderService.WORK_MS,-1),sequence=d.getLong(RenderService.PAINT_SEQ,0);
+                if(replacementFrame>=0&&(sequence<=priorPaint||remote==null||remote!=lastRenderer)){
+                    failedFrame(gen,"Outdated replacement. Reload.");return;
+                }
                 final SharedMemory owned=mem;mem=null;decodeOutstanding=true;
                 try {
                     decoder.execute(()->{
@@ -91,17 +151,15 @@ public final class MainActivity extends Activity {
                             decodeOutstanding=false;
                             if(closed||gen!=pending||!waiting||epoch!=e){if(result!=null)result.recycle();dropped++;if(!closed&&waiting&&gen==pending){waiting=false;ui.removeCallbacks(watchdog);}if(!closed&&!waiting&&remote!=null)requestIfNeeded(true,scrollDirection);return;}
                             waiting=false;ui.removeCallbacks(watchdog);
-                            if(result==null){status.setText(failure);return;}
-                            // Drop old bitmap tiles only when the replacement viewport is ready.
-                            if(gen==replacementFrame)while(cacheCount>0)removeTile(cacheCount-1);
-                            if(gen==layoutFrame){inPage.clear();updateNavigation();}
+                            if(result==null){failedFrame(gen,failure);return;}
+                            if(layoutFrame>=0){inPage.clear();updateNavigation();}
                             pageHeight=ph;desired=p.clampScroll(ph,desired);
-                            insertFrame(new Frame(result,p,start,ph,e,sequence));updateVisible();workerMs=work;totalMs=SystemClock.elapsedRealtime()-sentAt;decodeMs=decodeTime;renderCount++;
+                            insertFrame(new Frame(result,p,start,ph,e,sequence));revisionComplete();updateVisible();workerMs=work;totalMs=SystemClock.elapsedRealtime()-sentAt;decodeMs=decodeTime;renderCount++;
                             viewport.invalidate();showStatus();
                             requestIfNeeded(false,scrollDirection);
                         });
                     });
-                }catch(RejectedExecutionException ex){decodeOutstanding=false;owned.close();waiting=false;ui.removeCallbacks(watchdog);status.setText("Renderer decode unavailable.");}
+                }catch(RejectedExecutionException ex){decodeOutstanding=false;owned.close();failedFrame(gen,"Renderer decode unavailable.");}
             }catch(Exception|OutOfMemoryError ex){if(!closed)status.setText("Invalid frame. Reload.");}
             finally{if(mem!=null)mem.close();}
         }
@@ -127,10 +185,10 @@ public final class MainActivity extends Activity {
             return bmp;
         }catch(Exception|OutOfMemoryError ex){if(bmp!=null)bmp.recycle();throw ex;}finally{SharedMemory.unmap(raw);}
     }
-    private final Runnable watchdog=()->{waiting=false;pending=0;remote=null;status.setText("Renderer timed out. Reload to reconnect.");if(bound){unbindService(this.connection);bound=false;}};
+    private final Runnable watchdog=()->{waiting=false;pending=0;remote=null;if(replacementFrame>=0)clearFrame();status.setText("Renderer timed out. Reload to reconnect.");if(bound){unbindService(this.connection);bound=false;}};
     private final ServiceConnection connection=new ServiceConnection(){
         public void onServiceConnected(ComponentName name,IBinder service){if(closed)return;if(service==null){onNullBinding(name);return;}ui.removeCallbacks(watchdog);remote=new Messenger(service);waiting=false;requestIfNeeded(true,0);}
-        public void onServiceDisconnected(ComponentName name){closeSearch();if(loadingImage){cancelFetch();updateChrome();}buttonListener=null;remote=null;waiting=false;pending=0;ui.removeCallbacks(watchdog);status.setText("Renderer stopped. Reload to reconnect.");if(bound){unbindService(this);bound=false;}}
+        public void onServiceDisconnected(ComponentName name){closeSearch();if(loadingImage){cancelFetch();updateChrome();}buttonListener=null;remote=null;waiting=false;pending=0;if(replacementFrame>=0)clearFrame();ui.removeCallbacks(watchdog);status.setText("Renderer stopped. Reload to reconnect.");if(bound){unbindService(this);bound=false;}}
         public void onBindingDied(ComponentName name){onServiceDisconnected(name);}
         public void onNullBinding(ComponentName name){onServiceDisconnected(name);status.setText("Renderer failed to bind. Reload.");}
     };
@@ -141,12 +199,12 @@ public final class MainActivity extends Activity {
         if(Build.VERSION.SDK_INT>=30)root.setOnApplyWindowInsetsListener((v,i)->{android.graphics.Insets s=i.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.ime()|WindowInsets.Type.displayCutout());v.setPadding(s.left,s.top,s.right,s.bottom);return i;});
         setContentView(root);
         LinearLayout row=new LinearLayout(this);row.setPadding(dp(8),dp(6),dp(8),dp(4));row.setGravity(Gravity.CENTER_VERTICAL);
-        address=new AutoCompleteTextView(this);
+        address=new ManualAddress(this);
         address.setThreshold(2);
         address.setDropDownHeight(dp(224));
         address.setBackground(surface(0xfffffcf6,0xffd7d4c8,22));
         address.setPadding(dp(16),0,dp(8),0);
-        address.setOnItemClickListener((parent,v,position,id)->status.setText("Press Go to open this address."));
+        address.setOnItemClickListener((parent,v,position,id)->{address.invalidateSource();status.setText("Press Go to open this address.");});
         address.setSingleLine();address.setHint("Search or enter address");address.setTextDirection(View.TEXT_DIRECTION_LTR);address.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(2049)});address.setSelectAllOnFocus(true);address.setTextColor(ink);address.setTextSize(16);address.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_VARIATION_URI);address.setImeOptions(EditorInfo.IME_ACTION_GO|EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);address.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);address.setSaveEnabled(false);address.setContentDescription("HTTPS address or search query");
         row.addView(address,new LinearLayout.LayoutParams(0,dp(48),1));row.addView(button("Go",()->goAddress()),new LinearLayout.LayoutParams(dp(56),dp(48)));tabsButton=button("Tabs 1",()->chooseTab());tabsButton.setContentDescription("Manage tabs");row.addView(tabsButton,new LinearLayout.LayoutParams(dp(78),dp(48)));root.addView(row);
         address.setOnEditorActionListener((v,id,event)->{if(id==EditorInfo.IME_ACTION_GO||(event!=null&&event.getKeyCode()==KeyEvent.KEYCODE_ENTER&&event.getAction()==KeyEvent.ACTION_UP)){goAddress();return true;}return false;});
@@ -183,7 +241,7 @@ public final class MainActivity extends Activity {
         incoming=ExternalNavigation.inspect(intent,getPackageName());
     }
     @Override protected void onNewIntent(Intent intent){
-        super.onNewIntent(intent);dismissValidation();if(runningValidation!=null){cancelFetch();updateChrome();}closeSearch();tapToken++;
+        super.onNewIntent(intent);addressEpoch++;address.invalidateSource();endSite();dismissValidation();if(runningValidation!=null){cancelFetch();updateChrome();}closeSearch();tapToken++;
         setIntent(new Intent(Intent.ACTION_MAIN));
         inspectExternal(intent);
         offerExternal();
@@ -317,7 +375,7 @@ public final class MainActivity extends Activity {
             status.setText("Check cache cleanup in the menu. Files may remain.");
     }
     @Override protected void onSaveInstanceState(Bundle b){persist();b.putString(SESSION,(privateMode()?normal:browser).encode());super.onSaveInstanceState(b);}
-    @Override protected void onPause(){dismissValidation();if(runningValidation!=null){cancelFetch();updateChrome();}buttonListener=null;resumed=false;closeCacheOptions();tapToken++;closeSearch();if(loadingImage){cancelFetch();updateChrome();}super.onPause();}
+    @Override protected void onPause(){addressEpoch++;address.invalidateSource();endSite();dismissValidation();if(runningValidation!=null){cancelFetch();updateChrome();}buttonListener=null;resumed=false;closeCacheOptions();tapToken++;closeSearch();if(loadingImage){cancelFetch();updateChrome();}super.onPause();}
     @Override protected void onStop(){revokeCache(false);downloads.onStop();discardExternal();stopGestureMetrics();cancelRenderTick();if(liveCancel!=null){cancelFetch();updateChrome();status.setText("Request canceled while app backgrounded.");}persist();super.onStop();}
     private android.graphics.drawable.GradientDrawable surface(int color,int line,int radius){
         android.graphics.drawable.GradientDrawable bg=new android.graphics.drawable.GradientDrawable();
@@ -334,14 +392,21 @@ public final class MainActivity extends Activity {
         b.setOnClickListener(v->action.run());return b;}
     private void connect(){if(closed||bound)return;bound=bindService(new Intent(this,RenderService.class),connection,Context.BIND_AUTO_CREATE);if(!bound)status.setText("Could not start Blood renderer. Reload.");else{ui.removeCallbacks(watchdog);ui.postDelayed(watchdog,15000);}}
     private void goAddress(){
+        boolean entered=address.consumeDirect()&&resumed&&!privateMode()&&!restoring&&!browser.active().current().noStore;
+        directDocument=null;
         String raw=address.getText().toString();if(raw.length()>2048){status.setText("Address too long.");return;}int id=Pages.index(raw);
         if(id>=0){hideKeyboard();navigate(id);return;}
-        try{RouteGate.Approved approved=RouteGate.fromUserGo(raw);hideKeyboard();loadNetwork(approved);}
+        try{
+            RouteGate.Approved approved=RouteGate.fromUserGo(raw);
+            boolean protect=browser.active().current().noStore&&(approved.url.toASCIIString().equals(liveUrl)||approved.url.getRawQuery()!=null);
+            hideKeyboard();
+            loadNetwork(approved,protect,false,entered&&raw.equals(approved.url.toASCIIString()));
+        }
         catch(java.io.IOException e){cancelFetch();updateChrome();status.setText("Enter a public HTTPS address or search words. Use search: for ambiguous text.");}
     }
     private void hideKeyboard(){((InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(address.getWindowToken(),0);address.clearFocus();}
     private void cancelFetch(){
-        dismissValidation();
+        endSite();dismissValidation();
         if(validationLive!=null){validationLive.set(false);validationLive=null;}
         if(runningValidation!=null){runningValidation.close();runningValidation=null;}
         if(activeImage!=null){cancelReview(imageOwner,(int)activeImage.generation,activeImage.ticket);activeImage=null;imageOwner=null;}
@@ -370,7 +435,7 @@ public final class MainActivity extends Activity {
         if(old!=null)old.dismiss();
     }
     private void revokeCache(boolean explicit){
-        dismissValidation();if(runningValidation!=null){cancelFetch();updateChrome();}
+        endSite();dismissValidation();if(runningValidation!=null){cancelFetch();updateChrome();}
         closeCacheOptions();
         pageCache.disable(explicit);
     }
@@ -487,7 +552,9 @@ public final class MainActivity extends Activity {
             .setNegativeButton("Cancel",null);
         if(enabled)options.setMessage("Reuse up to four fresh public pages. Reload always checks the site. Turning off clears these files. Open tabs stay in memory.")
             .setPositiveButton("Turn off and clear",clear);
-        else options.setMessage((pageCache.needsCleanup()?"Files may remain. Choose Clear files to retry cleanup.\n\n":"")+"Reuse up to four fresh public pages for up to 5 minutes. Stores up to 128 KiB encrypted on this device. The cache index stays in memory. Clears on leaving the app or entering private tabs. No private pages or searches.")
+        else if(pageCache.needsCleanup())options.setMessage("Files may remain. Retry cleanup before enabling storage.")
+            .setNeutralButton("Clear files",clear);
+        else options.setMessage("Reuse up to four fresh public pages for up to 5 minutes. Stores up to 128 KiB encrypted on this device. The cache index stays in memory. Clears on leaving the app or entering private tabs. No private pages or searches.")
             .setNeutralButton("Clear files",clear)
             .setPositiveButton("Enable",(d,i)->{
                 if(consumeChoice(d,profile,token)){
@@ -506,16 +573,17 @@ public final class MainActivity extends Activity {
         if(liveCancel!=null){cancelFetch();updateChrome();}
         status.setText(value==TrackerBlocker.ENABLED?"Tracker filter enabled.":value==TrackerBlocker.ABSENT?"Tracker filter removed.":"Filter installed and disabled.");
     }
-    private void loadNetwork(RouteGate.Approved approved){
-        boolean protect=browser.active().current().noStore&&(approved.url.toASCIIString().equals(liveUrl)||approved.url.getRawQuery()!=null);
-        loadNetwork(approved,protect);
-    }
     private void loadNetwork(RouteGate.Approved approved,boolean protect){
         loadNetwork(approved,protect,false);
     }
     private void loadNetwork(RouteGate.Approved approved,boolean protect,boolean forceReload){
+        loadNetwork(approved,protect,forceReload,false);
+    }
+    private void loadNetwork(RouteGate.Approved approved,boolean protect,boolean forceReload,boolean entered){
+        if(pageCache.reserved()){endSite();status.setText("Site session ending. Try again.");return;}
         if(TrackerBlocker.blocks(filterState(),approved.url)){cancelFetch();updateChrome();status.setText("Navigation blocked by tracker filter.");return;}
         cancelFetch();protectRequest=protect;final int gen=liveRequest;final BrowserState.Tab target=browser.active();final SecureHttps.Cancellation cancellation=new SecureHttps.Cancellation();liveCancel=cancellation;
+        final int sourceEpoch=addressEpoch;
         final CacheOwner lease=privateMode()?null:pageCache.owner();
         updateChrome();status.setText("Requesting "+approved.origin+" · public HTTPS only…");
         fetchTimeout=()->{if(!closed&&gen==liveRequest){cancelFetch();updateChrome();status.setText("Request timed out; prior page retained.");}};ui.postDelayed(fetchTimeout,15000);
@@ -530,8 +598,10 @@ public final class MainActivity extends Activity {
                     if(response.fromCache&&(privateMode()||protect||forceReload||lease==null||!lease.session.active())){
                         cancelFetch();updateChrome();status.setText("Cached page unavailable. Reload.");return;
                     }
+                    boolean direct=entered&&sourceEpoch==addressEpoch&&resumed&&response.direct&&!privateMode()&&!protect&&!forceReload;
                     commitNetwork(gen,target,response.url,response.html,response.noStore,
                         !response.fromCache&&response.imageAllowed,response.fromCache,response.recordIdentity);
+                    if(direct&&liveHtml==response.html)directDocument=liveHtml;
                 });
             }catch(Exception e){final String reason=NetworkDocument.failure(e);ui.post(()->{if(!closed&&gen==liveRequest){cancelFetch();updateChrome();status.setText(reason+" Prior page retained.");}});}
             finally{if(lease!=null)ui.post(()->{if(!closed)pageCache.checkAfterUse(lease);});}
@@ -588,7 +658,7 @@ public final class MainActivity extends Activity {
         });
     }
     private boolean linkCurrent(int version,int token,int navigation){
-        return !closed&&!isFinishing()&&version==epoch&&token==tapToken&&navigation==liveRequest&&liveCancel==null;
+        return !pageCache.reserved()&&replacementFrame<0&&!closed&&!isFinishing()&&version==epoch&&token==tapToken&&navigation==liveRequest&&liveCancel==null;
     }
     private void confirmLink(RouteGate.Approved link,int version,int token,int navigation){
         if(!linkCurrent(version,token,navigation))return;
@@ -607,7 +677,7 @@ public final class MainActivity extends Activity {
     private boolean requestedButton;
     private long requestedPaint;
     private boolean armButton(int version,Messenger owner,byte[] source,java.util.function.Consumer<String> listener){
-        if(listener==null||buttonListener!=null||version!=epoch||owner==null||owner!=remote||owner!=lastRenderer||
+        if(pageCache.reserved()||replacementFrame>=0||listener==null||buttonListener!=null||version!=epoch||owner==null||owner!=remote||owner!=lastRenderer||
            privateMode()||isLocal()||!resumed||closed||isFinishing()||liveCancel!=null||waiting||decodeOutstanding||
            frame==null||frame.epoch!=epoch||frame.sequence<=0||source==null||source!=liveHtml||
            source!=browser.active().current().html||browser.active().current().fromCache||browser.active().current().noStore)return false;
@@ -615,7 +685,7 @@ public final class MainActivity extends Activity {
         return true;
     }
     private void hitLink(float x,float y){
-        if(closed||isLocal()||liveHtml==null||liveCancel!=null||remote==null||remote!=lastRenderer||
+        if(replacementFrame>=0||closed||isLocal()||liveHtml==null||liveCancel!=null||remote==null||remote!=lastRenderer||
            frame==null||frame.epoch!=epoch||waiting||decodeOutstanding||desired!=visibleY||visibleY!=frame.start)return;
         ViewportPlan p=frame.plan;
         int w=viewport.getWidth(),h=viewport.getHeight();
@@ -627,12 +697,13 @@ public final class MainActivity extends Activity {
     }
     private void lookup(boolean form,int cx,int cy){lookup(form,cx,cy,false);}
     private void lookup(boolean form,int cx,int cy,boolean image){
-        if(closed||isLocal()||liveHtml==null||liveCancel!=null||remote==null||remote!=lastRenderer||
+        if(pageCache.reserved()||replacementFrame>=0||closed||isLocal()||liveHtml==null||liveCancel!=null||remote==null||remote!=lastRenderer||
            frame==null||frame.epoch!=epoch||waiting||decodeOutstanding||desired!=visibleY||visibleY!=frame.start){
             if(form||image)status.setText("Wait for the page to finish rendering.");
             return;
         }
         ViewportPlan p=frame.plan;
+        if(image&&!canReviewImage()){status.setText("No further images available for this page.");return;}
         if(imageReview!=null)closeSearch();
         requestedForm=form;requestedImage=image;
         requestedButton=!form&&!image&&buttonListener!=null;
@@ -643,10 +714,10 @@ public final class MainActivity extends Activity {
         b.putInt(RenderService.GEN,pending);b.putInt(RenderService.DOC,epoch);b.putInt(RenderService.PAGE,page);
         b.putInt(RenderService.W,p.cssW);b.putInt(RenderService.H,p.cssH);b.putInt(RenderService.SCALE,p.scaleQ);
         b.putInt(RenderService.Y,visibleY);b.putInt(RenderService.TAP_X,cx);b.putInt(RenderService.TAP_Y,cy);
-        if(requestedButton)b.putLong(RenderService.PAINT_SEQ,requestedPaint);
+        b.putLong(RenderService.PAINT_SEQ,requestedPaint);
         Message m=Message.obtain(null,requestedButton?RenderService.BUTTON:image?RenderService.IMAGE_REF:form?RenderService.SEARCH_FORM:RenderService.HIT);m.setData(b);m.replyTo=receiver;
         try{remote.send(m);ui.removeCallbacks(watchdog);ui.postDelayed(watchdog,15000);}
-        catch(RemoteException ex){waiting=false;remote=null;status.setText("Renderer disconnected. Reload.");}
+        catch(RemoteException ex){waiting=false;remote=null;if(replacementFrame>=0)clearFrame();status.setText("Renderer disconnected. Reload.");}
     }
     private void receiveHit(Message m){
         if(closed||!waiting||pending!=hitRequest)return;
@@ -711,7 +782,7 @@ public final class MainActivity extends Activity {
     }
     private boolean imagePage(){
         BrowserState.Entry entry=browser.active().current();
-        return !privateMode()&&!isLocal()&&entry.imageEligible&&!entry.noStore&&
+        return !pageCache.reserved()&&replacementFrame<0&&!privateMode()&&!isLocal()&&entry.imageEligible&&!entry.noStore&&
                 liveHtml!=null&&liveHtml==entry.html&&liveUrl!=null&&liveUrl.equals(entry.url)&&
                 remote!=null&&remote==lastRenderer;
     }
@@ -735,7 +806,7 @@ public final class MainActivity extends Activity {
             this.version=version;this.token=token;this.navigation=navigation;this.ticket=ticket;
         }
         boolean current(){
-            return imageReview==this&&formCurrent(version,token,navigation)&&imagePage()&&remote==owner&&
+            return imageReview==this&&formCurrent(version,token,navigation)&&canReviewImage()&&remote==owner&&
                 document==liveHtml&&filter==filterState();
         }
         void abandon(){
@@ -782,7 +853,7 @@ public final class MainActivity extends Activity {
         }
     }
     private void reviewImage(int version,int token,int navigation,byte[] raw,int[] sizes,long ticket){
-        if(!imagePage()||!formCurrent(version,token,navigation)){
+        if(!canReviewImage()||!formCurrent(version,token,navigation)||ticket<=lastImageGrant){
             cancelReview(remote,version,ticket);return;
         }
         closeSearch();
@@ -803,6 +874,12 @@ public final class MainActivity extends Activity {
         }catch(RejectedExecutionException closing){review.abandon();}
     }
     private void loadImage(ImageChoices choice,int version,Messenger owner){
+        if(!canReviewImage()||owner!=remote||choice.ticket<=lastImageGrant||
+                choice.generation!=epoch||version!=epoch){
+            cancelReview(owner,version,choice.ticket);return;
+        }
+        imageAttempts.put(liveHtml,attemptsUsed()+1);
+        lastImageGrant=choice.ticket;
         cancelFetch();loadingImage=true;
         activeImage=choice;imageOwner=owner;
         RouteGate.Approved target=choice.target;
@@ -1038,14 +1115,20 @@ public final class MainActivity extends Activity {
             ui.post(()->{if(exporting==stop)exporting=null;if(!closed&&!privateMode())status.setText(outcome);});
         });
     }
+    private long menuSequence;
     private void showMenu(){
-        final int menuEpoch=epoch;
+        if(!resumed||closed||isFinishing()||pageCache.reserved()||imageReview!=null||searchDialog!=null)return;
+        final long handle=++menuSequence;
+        final int menuEpoch=epoch,menuToken=tapToken,menuNavigation=liveRequest;
         final BrowserState.Entry entry=browser.active().current();
         boolean saved=bookmarkable()?browser.isBookmarked(page):browser.marked(liveUrl);
         java.util.ArrayList<String> rows=new java.util.ArrayList<>();
         java.util.ArrayList<Runnable> actions=new java.util.ArrayList<>();
         rows.add(privateMode()?"Close private tabs":"Open private tabs");actions.add(this::togglePrivate);
         rows.add("Reading view and find");actions.add(this::showReader);
+        if(canReviewSite(entry,menuEpoch)&&pageCache.available()){
+            rows.add("Temporary site session");actions.add(()->reviewSite(entry,menuEpoch));
+        }
         if(!isLocal()&&liveHtml!=null){
             if(!privateMode()&&!entry.noStore&&(entry.imageEligible||downloads.active())){
                 rows.add("Downloads");
@@ -1056,13 +1139,13 @@ public final class MainActivity extends Activity {
                             !entry.imageEligible||html!=entry.html||!formCurrent(menuEpoch,token,nav))return;
                     downloads.show(liveUrl,html,false,
                         uri->TrackerBlocker.blocks(filterState(),uri),
-                        ()->!closed&&!isFinishing()&&menuEpoch==epoch&&nav==liveRequest&&!privateMode()&&
+                        ()->!closed&&!isFinishing()&&menuEpoch==epoch&&nav==liveRequest&&!privateMode()&&!pageCache.reserved()&&
                             entry==browser.active().current()&&!entry.noStore&&entry.imageEligible&&
                             html==liveHtml&&html==entry.html);
                 });
             }
             rows.add("Search form on this page");actions.add(()->lookup(true,-1,-1));
-            if(imagePage()) {rows.add("Load page image");actions.add(()->lookup(false,-1,-1,true));}
+            if(canReviewImage()) {rows.add("Load page image");actions.add(()->lookup(false,-1,-1,true));}
         }
         rows.add("Home");actions.add(()->navigate(0));
         rows.add("Local pages");actions.add(this::localPages);
@@ -1111,8 +1194,13 @@ public final class MainActivity extends Activity {
         rows.add("Clear bookmarks");actions.add(()->confirmClear(true));
         rows.add("Frame metrics");actions.add(this::showMetrics);
         dialog().setTitle(privateMode()?"Private · memory only":"Browser menu")
-          .setItems(rows.toArray(new String[0]),(d,i)->{if(menuEpoch==epoch&&entry==browser.active().current())actions.get(i).run();})
-          .setNegativeButton("Cancel",null).show();
+          .setItems(rows.toArray(new String[0]),(d,i)->{
+              if(handle!=menuSequence||!((android.app.AlertDialog)d).isShowing()||i<0||i>=actions.size())return;
+              menuSequence++;
+              if(resumed&&!closed&&!isFinishing()&&menuEpoch==epoch&&menuToken==tapToken&&menuNavigation==liveRequest&&
+                      !pageCache.reserved()&&imageReview==null&&searchDialog==null&&entry==browser.active().current())
+                  actions.get(i).run();
+          }).setNegativeButton("Cancel",null).show();
     }
     private void showBookmarks(){
         int[] local=browser.bookmarks();String[] web=browser.webBookmarks();
@@ -1163,7 +1251,7 @@ public final class MainActivity extends Activity {
         if(y>=0&&plan!=null){jumpTo(y);return;}
         if(browser.move(d))activate();
     }
-    private void activate(){downloads.clear();page=browser.active().current().route;desired=browser.active().current().scroll;liveHtml=browser.active().current().html;liveUrl=browser.active().current().url;newDocument();}
+    private void activate(){endSite();directDocument=null;downloads.clear();page=browser.active().current().route;desired=browser.active().current().scroll;liveHtml=browser.active().current().html;liveUrl=browser.active().current().url;newDocument();}
     private void newDocument(){stopGestureMetrics();epoch++;pageHeight=0;scrollDirection=1;plan=ViewportPlan.choose(viewport.getWidth(),viewport.getHeight(),getResources().getDisplayMetrics().density);clearFrame();updateChrome();persist();status.setText("Blood native · rendering "+title()+"…");requestIfNeeded(true,0);}
     private void reload(){if(liveCancel!=null){cancelFetch();updateChrome();status.setText("Stopped.");return;}if(page==BrowserState.LIVE){try{loadNetwork(RouteGate.approveUrl(liveUrl),browser.active().current().noStore,true);}catch(java.io.IOException e){status.setText("Enter an HTTPS URL and press Go.");}return;}cancelFetch();newDocument();if(remote==null){if(bound){unbindService(connection);bound=false;}connect();}}
     private void refreshSuggestions(){
@@ -1212,7 +1300,8 @@ public final class MainActivity extends Activity {
     private void cancelRenderTick(){if(renderPosted&&viewport!=null){viewport.removeCallbacks(renderTick);renderPosted=false;}}
     private void scheduleLatest(){if(renderPosted){coalesced++;return;}renderPosted=true;viewport.postOnAnimation(renderTick);}
     private void clearFrame(){
-        dismissValidation();
+        revisionComplete();lastImageGrant=0;
+        endSite();dismissValidation();
         if(runningValidation!=null||loadingImage){cancelFetch();updateChrome();}
         buttonListener=null;
         closeSearch();inPage.clear();
@@ -1239,7 +1328,7 @@ public final class MainActivity extends Activity {
     private void requestIfNeeded(boolean force,int direction){requestViewport(direction,null,0,0,null);}
     // Internal adapter seam for a document-bound runtime. No JS engine or external message entry here.
     private boolean applyText(int version,Messenger owner,byte[] source,String id,String token,String text){
-        if(version!=epoch||owner==null||remote!=owner||lastRenderer!=owner||isLocal()||source==null||
+        if(pageCache.reserved()||replacementFrame>=0||version!=epoch||owner==null||remote!=owner||lastRenderer!=owner||isLocal()||source==null||
            source!=liveHtml||!resumed||isFinishing()||closed||liveCancel!=null||waiting||decodeOutstanding||
            frame==null||frame.epoch!=epoch||desired!=visibleY||frame.start!=visibleY||plan==null||
            id==null||token==null||text==null||!id.matches("[A-Za-z0-9_-]{1,64}")||
@@ -1253,16 +1342,21 @@ public final class MainActivity extends Activity {
     }
     private void requestViewport(int direction,byte[] payload,int idLength,int classLength,ImageChoices image){
         if(closed||remote==null||plan==null||decodeOutstanding)return;
-        int start=payload==null?nextStart(direction):visibleY;
+        if(payload!=null&&(replacementFrame>=0||frame==null||frame.sequence<=0||remote!=lastRenderer))return;
+        boolean recovering=replacementFrame>=0;
+        int start=recovering?plan.clampScroll(pageHeight,desired):payload==null?nextStart(direction):visibleY;
         if(start<0)return;
         if(waiting){if(pendingEpoch!=epoch||pendingStart!=start)coalesced++;return;}
         int req=++serial;pending=req;pendingEpoch=epoch;pendingPlan=plan;pendingStart=start;waiting=true;sentAt=SystemClock.elapsedRealtime();
         Bundle b=new Bundle();b.putInt(RenderService.GEN,req);b.putInt(RenderService.PAGE,page);b.putInt(RenderService.W,plan.cssW);b.putInt(RenderService.H,plan.cssH);b.putInt(RenderService.SCALE,plan.scaleQ);b.putInt(RenderService.Y,start);
-        boolean open=frame==null||lastRenderer!=remote;
+        boolean open=lastRenderer!=remote||(frame==null&&!recovering);
+        if(open&&recovering)revisionComplete();
         b.putBoolean(RenderService.OPEN,open);b.putInt(RenderService.DOC,epoch);
         if(open&&!isLocal()){if(liveHtml==null){waiting=false;status.setText("Page body no longer cached. Press Go or Reload to fetch it.");return;}b.putByteArray(RenderService.HTML,liveHtml);}
         int command=RenderService.RENDER;
         if(payload!=null){
+            priorPaint=frame.sequence;
+            b.putLong(RenderService.PAINT_SEQ,priorPaint);
             replacementFrame=req;b.putByteArray(RenderService.HTML,payload);
             if(image!=null){
                 command=RenderService.IMAGE_SET;
@@ -1273,7 +1367,7 @@ public final class MainActivity extends Activity {
             }
         }
         Message msg=Message.obtain(null,command);msg.setData(b);msg.replyTo=receiver;
-        try{remote.send(msg);lastRenderer=remote;ui.removeCallbacks(watchdog);ui.postDelayed(watchdog,15000);}catch(RemoteException ex){waiting=false;remote=null;status.setText("Renderer disconnected. Reload.");}
+        try{remote.send(msg);lastRenderer=remote;ui.removeCallbacks(watchdog);ui.postDelayed(watchdog,15000);}catch(RemoteException ex){waiting=false;remote=null;if(replacementFrame>=0)clearFrame();status.setText("Renderer disconnected. Reload.");}
     }
     private void showStatus(){
         if(frame==null){status.setText("Blood native · "+title()+" · rendering…");return;}
@@ -1319,7 +1413,7 @@ public final class MainActivity extends Activity {
     }
     private void handleBack(){if(liveCancel!=null)reload();else if(inPage.can(-1)||browser.active().canBack())move(-1);else if(privateMode())togglePrivate();else finish();}
     @Override public void onBackPressed(){handleBack();}
-    @Override protected void onDestroy(){closed=true;revokeCache(false);downloads.clear();closeSearch();discardExternal();pendingSource=null;if(exporting!=null)exporting.set(true);exportIo.shutdownNow();if(unregisterBack!=null)unregisterBack.run();cancelRenderTick();stopMetrics();cancelFetch();fetcher.shutdownNow();decoder.shutdown();ui.removeCallbacks(watchdog);if(bound){unbindService(connection);bound=false;}for(int i=0;i<cacheCount;i++){cache[i].map.recycle();cache[i]=null;}cacheCount=0;frame=null;super.onDestroy();}
+    @Override protected void onDestroy(){closed=true;revokeCache(false);pageCache.shutdown();downloads.clear();closeSearch();discardExternal();pendingSource=null;if(exporting!=null)exporting.set(true);exportIo.shutdownNow();if(unregisterBack!=null)unregisterBack.run();cancelRenderTick();stopMetrics();cancelFetch();fetcher.shutdownNow();decoder.shutdown();ui.removeCallbacks(watchdog);if(bound){unbindService(connection);bound=false;}for(int i=0;i<cacheCount;i++){cache[i].map.recycle();cache[i]=null;}cacheCount=0;frame=null;super.onDestroy();}
     private final class Viewport extends View{
         private float last,carry;private boolean singleTouch;private final Paint paint=new Paint(Paint.FILTER_BITMAP_FLAG);private final Rect source=new Rect(),target=new Rect();
         private final OverScroller fling=new OverScroller(MainActivity.this);
@@ -1420,7 +1514,7 @@ public final class MainActivity extends Activity {
             final int action=e.getActionMasked();
             if(action==MotionEvent.ACTION_DOWN){
                 tapToken++;
-                canTap=!flinging&&!waiting&&!decodeOutstanding;
+                canTap=replacementFrame<0&&!flinging&&!waiting&&!decodeOutstanding;
                 endMotion();pressed=frame;downX=e.getX();downY=e.getY();
                 last=downY;carry=0;singleTouch=true;moved=false;
                 velocity=VelocityTracker.obtain();startGestureMetrics();

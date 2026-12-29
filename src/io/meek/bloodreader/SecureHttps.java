@@ -48,10 +48,12 @@ public final class SecureHttps {
         public final String contentType, text;
         /** Ephemeral navigation. A false value grants no HTTP cache permission. */
         public final boolean noStore;
+        final boolean direct;
         /** Enforcing, report-only or legacy CSP on the chain, or ambiguous HTML policy metadata. */
         public final boolean hasCsp;
         final ResponsePolicy policy;
-        private Page(URI u,Response response){
+        private Page(URI u,Response response,boolean direct){
+            this.direct=direct;
             url=u;
             contentType=response.contentType;
             text=response.text;
@@ -432,7 +434,7 @@ public final class SecureHttps {
                 final CacheProbe probe=CacheProbe.start(session,target,hop);
                 Response r=exchange(context,target,cancel,false,in->parse(in,ephemeral,csp,
                     probe,System::currentTimeMillis));
-                if(r.location==null)return r.page(target);
+                if(r.location==null)return new Page(target,r,hop==0);
                 if(hop==MAX_REDIRECTS)throw bad("redirect limit");
                 URI transportTarget=redirect(target,r.location);
                 URI approvedTarget=approval.redirect(target,r.location,hop+1);
@@ -554,11 +556,26 @@ public final class SecureHttps {
     static DownloadTransfer.Receipt download(DownloadTransfer.Attempt a)throws IOException{
         return transfer(a.cancel,context->exchange(context,a.target,a.cancel,a.request(),a::receive));
     }
+    // Dedicated credential-capable one-shot path. No cache delegate or redirect loop.
+    static void firstParty(FirstPartyTransport request)throws IOException{
+        Cancellation cancel=request.cancellation;
+        transfer(cancel,context->exchange(context,request.target.url,cancel,request::write,input->{
+            request.receive(input);return Boolean.TRUE;
+        }));
+    }
+    private interface Write { void send(OutputStream output)throws IOException; }
     private interface WireRequest { byte[] encode()throws IOException; }
     private static <T> T exchange(SSLContext context,URI target,Cancellation cancel,byte[] bytes,Reader<T> reader)throws IOException{
         return exchange(context,target,cancel,()->bytes,reader);
     }
     private static <T> T exchange(SSLContext context,URI target,Cancellation cancel,WireRequest request,Reader<T> reader)throws IOException{
+        return exchange(context,target,cancel,out->{
+            byte[] bytes=request.encode();
+            cancel.check();
+            out.write(bytes);out.flush();
+        },reader);
+    }
+    private static <T> T exchange(SSLContext context,URI target,Cancellation cancel,Write writer,Reader<T> reader)throws IOException{
         cancel.check();
         String host=target.getHost().toLowerCase(Locale.ROOT);
         Socket raw=connect(resolve(host,cancel),cancel);
@@ -571,10 +588,7 @@ public final class SecureHttps {
                 startTls(tls,host);
                 if(!peer.equals(tls.getInetAddress()))throw bad("TLS peer mismatch");
                 cancel.check();
-                byte[] bytes=request.encode(); // conditional ownership rechecked after DNS and TLS
-                cancel.check();
-                tls.getOutputStream().write(bytes);
-                tls.getOutputStream().flush();
+                writer.send(tls.getOutputStream()); // recheck ownership after DNS and TLS
                 T result=reader.read(tls.getInputStream());
                 cancel.check();
                 return result;
@@ -590,7 +604,7 @@ public final class SecureHttps {
         }
         Page page(URI current){
             if(location!=null)throw new IllegalStateException("Uncommitted redirect");
-            return new Page(current,this);
+            return new Page(current,this,false);
         }
     }
     static final class Framing {
@@ -754,6 +768,18 @@ public final class SecureHttps {
         return normalized.equals("content-security-policy")||normalized.equals("x-content-security-policy")||
             normalized.equals("x-webkit-csp");
     }
+    static byte[] firstPartyBody(InputStream input,FirstPartyTransport capture)throws IOException{
+        Framing frame=new Framing(input);
+        try{
+            Headers h=new Headers(frame,null,false,null,capture);
+            String length=h.fields.get("content-length");
+            if(h.code!=200||h.noStore||length==null||!length.matches("[1-9][0-9]{0,4}"))
+                throw bad("Session response refused");
+            Response response=readBody(frame,h,true,false,null,System::currentTimeMillis);
+            if(frame.in.read()!=-1)throw bad("Trailing response bytes");
+            return NetworkDocument.html(response.contentType,response.text);
+        }finally{Arrays.fill(frame.buf,(byte)0);}
+    }
     static final class Headers {
         final int code;
         final Map<String,String> fields=new HashMap<>();
@@ -761,6 +787,9 @@ public final class SecureHttps {
         Headers(Framing f,CacheProbe probe)throws IOException{this(f,probe,false);}
         Headers(Framing f,CacheProbe probe,boolean download)throws IOException{this(f,probe,download,null);}
         Headers(Framing f,CacheProbe probe,boolean download,ResponsePolicy stale)throws IOException{
+            this(f,probe,download,stale,null);
+        }
+        Headers(Framing f,CacheProbe probe,boolean download,ResponsePolicy stale,FirstPartyTransport capture)throws IOException{
             String status=f.line();
             if(!status.matches("HTTP/1\\.[01] [0-9]{3}(?: [ -~]*)?"))throw bad("status line");
             code=Integer.parseInt(status.substring(9,12));
@@ -768,12 +797,15 @@ public final class SecureHttps {
             // complete normal policy, with the original request start time and no inherited age.
             if(code==304&&stale!=null)probe.previous=stale;
             for(int i=0;;i++){
-                String line=f.line();if(line.isEmpty())break;
+                String line=capture==null?f.line():capture.headerLine(f);
+                if(line==null){if(i>=MAX_HEADERS)throw bad("header count");continue;}
+                if(line.isEmpty())break;
                 if(i>=MAX_HEADERS)throw bad("header count");
                 int colon=line.indexOf(':');if(colon<1)throw bad("header syntax");
                 String name=line.substring(0,colon).toLowerCase(Locale.ROOT);
                 if(!name.matches("[!#$%&'*+.^_`|~0-9a-z-]+"))throw bad("header name");
                 String value=line.substring(colon+1).trim();
+                if(capture!=null)capture.checkHeader(name,value);
                 if(download){
                     if(name.equals("etag")||name.equals("content-range")){
                         if(fields.put(name,value)!=null)throw bad("duplicate download validator");

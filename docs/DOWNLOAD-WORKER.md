@@ -20,12 +20,12 @@ Host tests use the synthetic exchange seam, an ordinary temporary directory and 
 ~~~bash
 set -eo pipefail
 mkdir -p out/worker evidence
-(java -jar "$ECJ" -proc:none -source 8 -target 8 -d out/worker src/io/meek/bloodreader/{DownloadWorker,DownloadTransfer,SecureHttps,RouteGate,ImageRequest}.java tests/{DownloadWorkerTest,DownloadTransferTest}.java
+(java -jar "$ECJ" -proc:none -source 8 -target 8 -d out/worker src/io/meek/bloodreader/{DownloadWorker,DownloadTransfer,SecureHttps,RouteGate,ImageRequest,FirstPartyTransport,FirstPartySession,StorageLifetime,CacheDisk,CacheOwner,NetworkDocument,SessionCookies}.java tests/{DownloadWorkerTest,DownloadTransferTest}.java
 for t in DownloadWorkerTest DownloadTransferTest; do
  java -Xmx16m -Djava.io.tmpdir="$PWD/out" -cp out/worker io.meek.bloodreader.$t
 done) 2>&1 | tee evidence/worker.log
 set -eo pipefail
 mkdir -p out/download-api
-java -jar "$ECJ" -proc:none -source 8 -target 8 -bootclasspath "$ANDROID_JAR:$TOOLS/core-lambda-stubs.jar" -d out/download-api src/io/meek/bloodreader/{DownloadWorker,DownloadTransfer,SecureHttps,RouteGate,ImageRequest}.java
+java -jar "$ECJ" -proc:none -source 8 -target 8 -bootclasspath "$ANDROID_JAR:$TOOLS/core-lambda-stubs.jar" -d out/download-api src/io/meek/bloodreader/{DownloadWorker,DownloadTransfer,SecureHttps,RouteGate,ImageRequest,FirstPartyTransport,FirstPartySession,StorageLifetime,CacheDisk,CacheOwner,NetworkDocument,SessionCookies}.java
 echo "PASS API 36 compile only" | tee evidence/worker-api.log
 ~~~

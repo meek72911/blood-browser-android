@@ -1,6 +1,6 @@
 # 0.8.9 candidate session cookies
 
-Offline Java adapter only. No transport, login, Android UI, DOM or persistent-store integration. The current browser remains anonymous. This limited subset follows [RFC 6265 path and expiry rules](https://www.rfc-editor.org/rfc/rfc6265.html#section-5.1.4) and the [Set-Cookie attribute and prefix reference](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Set-Cookie). It does not implement general browser cookie compatibility.
+This version of the adapter was offline only. This describes the original isolated adapter. [The 0.9.3 reader](TEMPORARY-SESSION.md) adds more restrictive one-request rules. This limited subset follows [RFC 6265 path and expiry rules](https://www.rfc-editor.org/rfc/rfc6265.html#section-5.1.4) and the [Set-Cookie attribute and prefix reference](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Set-Cookie). It does not implement general browser cookie compatibility.
 
 ## Boundaries
 
@@ -21,10 +21,10 @@ Offline Java adapter only. No transport, login, Android UI, DOM or persistent-st
 ~~~bash
 set -eo pipefail
 mkdir -p out/cookies evidence
-(java -jar "$ECJ" -proc:none -source 8 -target 8 -d out/cookies src/io/meek/bloodreader/{SessionCookies,SecureHttps,DownloadTransfer,RouteGate,ImageRequest}.java tests/SessionCookiesTest.java
+(java -jar "$ECJ" -proc:none -source 8 -target 8 -d out/cookies src/io/meek/bloodreader/{SessionCookies,SecureHttps,DownloadTransfer,RouteGate,ImageRequest,FirstPartyTransport,FirstPartySession,StorageLifetime,CacheDisk,CacheOwner,NetworkDocument}.java tests/SessionCookiesTest.java
 java -cp out/cookies io.meek.bloodreader.SessionCookiesTest) 2>&1 | tee evidence/session-cookies.log
 set -eo pipefail
 mkdir -p out/cookie-api
-java -jar "$ECJ" -proc:none -source 8 -target 8 -bootclasspath "$ANDROID_JAR:$TOOLS/core-lambda-stubs.jar" -d out/cookie-api src/io/meek/bloodreader/{SessionCookies,SecureHttps,DownloadTransfer,RouteGate,ImageRequest}.java
+java -jar "$ECJ" -proc:none -source 8 -target 8 -bootclasspath "$ANDROID_JAR:$TOOLS/core-lambda-stubs.jar" -d out/cookie-api src/io/meek/bloodreader/{SessionCookies,SecureHttps,DownloadTransfer,RouteGate,ImageRequest,FirstPartyTransport,FirstPartySession,StorageLifetime,CacheDisk,CacheOwner,NetworkDocument}.java
 echo "PASS API 36 compile only, no wire integration" | tee evidence/session-cookies-api.log
 ~~~

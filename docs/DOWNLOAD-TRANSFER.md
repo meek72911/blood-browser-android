@@ -19,12 +19,12 @@ Tests use only synthetic streams and throwaway local files. They exercise cancel
 ~~~bash
 set -eo pipefail
 mkdir -p out/download evidence
-(java -jar "$ECJ" -proc:none -source 8 -target 8 -d out/download src/io/meek/bloodreader/{DownloadTransfer,SecureHttps,RouteGate,ImageRequest,NetworkDocument}.java tests/{DownloadTransferTest,ImageRequestTest,SecureHttpsTest,ResponsePolicyTest,NoStoreHeaderTest,NavigationTest,RouteGateTest}.java
+(java -jar "$ECJ" -proc:none -source 8 -target 8 -d out/download src/io/meek/bloodreader/{DownloadTransfer,SecureHttps,RouteGate,ImageRequest,NetworkDocument,FirstPartyTransport,FirstPartySession,StorageLifetime,CacheDisk,CacheOwner,SessionCookies}.java tests/{DownloadTransferTest,ImageRequestTest,SecureHttpsTest,ResponsePolicyTest,NoStoreHeaderTest,NavigationTest,RouteGateTest,FirstPartyTransport,FirstPartySession,StorageLifetime,CacheDisk,CacheOwner,NetworkDocument,SessionCookies}.java
 for t in DownloadTransferTest ImageRequestTest SecureHttpsTest ResponsePolicyTest NoStoreHeaderTest NavigationTest RouteGateTest; do
  java -Xmx16m -Djava.io.tmpdir="$PWD/out" -cp out/download io.meek.bloodreader.$t
 done) 2>&1 | tee evidence/download.log
 set -eo pipefail
 mkdir -p out/download-api
-java -jar "$ECJ" -proc:none -source 8 -target 8 -bootclasspath "$ANDROID_JAR:$TOOLS/core-lambda-stubs.jar" -d out/download-api src/io/meek/bloodreader/{DownloadTransfer,SecureHttps,RouteGate,ImageRequest}.java
+java -jar "$ECJ" -proc:none -source 8 -target 8 -bootclasspath "$ANDROID_JAR:$TOOLS/core-lambda-stubs.jar" -d out/download-api src/io/meek/bloodreader/{DownloadTransfer,SecureHttps,RouteGate,ImageRequest,FirstPartyTransport,FirstPartySession,StorageLifetime,CacheDisk,CacheOwner,NetworkDocument,SessionCookies}.java
 echo "PASS API 36 compile only" | tee evidence/download-api.log
 ~~~
