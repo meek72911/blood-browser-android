@@ -14,6 +14,8 @@ priv struct Page {
     db:fonts.FontDb
     images:paint.Images
     cache:paint.Cache
+    resource_blocked:bool
+    selected_image:base.NodeId = base.NO_NODE
 }
 priv enum Prepared { Ready(Page), ParserCut, LayoutInvalid }
 
@@ -44,6 +46,7 @@ priv fn prepare(input:[u8],w:f32,h:f32) -> Prepared {
     parser.finish()
     while !(parser.run(mut doc) is .Done) {}
     if parser.is_cut() {return .ParserCut}
+    let resource_blocked=parser.ambiguous_images()
     let db=fonts.FontDb.new()
     let engine=css.Engine.new(css.Media {width:w,height:h})
     let sheets:Vec<css.Sheet>=[]
@@ -57,7 +60,7 @@ priv fn prepare(input:[u8],w:f32,h:f32) -> Prepared {
     attach_inline(doc,mut images,mut sizes)
     let tree=layout.run(doc,styles,mut db,sizes,layout.Options {viewport:base.Size {w,h},max_boxes:2048})
     if tree.cut || !tree.page.h.is_finite() || tree.page.h<0.0 || tree.page.h>16384.0 {return .LayoutInvalid}
-    .Ready(Page {doc:move doc,styles:move styles,tree:move tree,db:move db,images:move images,cache:paint.Cache.new()})
+    .Ready(Page {doc:move doc,styles:move styles,tree:move tree,db:move db,images:move images,cache:paint.Cache.new(),resource_blocked})
 }
 priv fn draw(mut p:Page,w:u32,h:u32,q:u32,y:u32,retained:bool) -> raster.Bitmap {
     p.tree.repin(base.Point {x:0.0,y:y.to_f32()})

@@ -1,6 +1,6 @@
 namespace reader_session
 
-// Host experiment. One matching source per document, including failed attempts.
+// One matching source per document, including failed attempts.
 priv fn still_png(b:[u8]) -> bool {
     if b.len()<45 || b.len()>12288 || std.bytes.load_u32_be(b,0)!=0x89504e47 ||
        std.bytes.load_u32_be(b,4)!=0x0d0a1a0a || std.bytes.load_u32_be(b,8)!=13 ||
@@ -30,6 +30,10 @@ priv fn inline_png(src:str) -> Option<paint.Picture> {
     for i in prefix.len()..src.len() {text.push(src.byte(i))}
     let bytes=try {std.enc.base64_decode_vec_with(text,.Standard,.Strict)?}
         catch {std.Malformed { .. } => return .None}
+    capped_png(bytes)
+}
+
+priv fn capped_png(bytes:[u8]) -> Option<paint.Picture> {
     if !still_png(bytes) {return .None}
     let caps=image.Caps {max_pixels:16384,max_chunks:64}
     let img=try {image.png_decode(bytes,caps,.Libpng)?}

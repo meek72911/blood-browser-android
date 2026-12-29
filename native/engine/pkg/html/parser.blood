@@ -53,6 +53,7 @@ pub struct Parser {
     priv names: Vec<CachedName>
     /// Per attribute atom, the last tag that had it.
     priv seen: Vec<u32> = []
+    priv duplicate_image_attr: bool = false
     priv tag_serial: u32 = 0
     // The current tag.
     priv tag_name: base.Atom = base.NO_ATOM
@@ -104,6 +105,8 @@ pub fn Parser.is_open(p: Parser, n: base.NodeId) -> bool {
     for e in p.open { if e.node == n { return true } }
     false
 }
+pub fn Parser.ambiguous_images(p: Parser) -> bool { p.duplicate_image_attr }
+
 pub fn Parser.is_cut(p: Parser) -> bool { p.cut }
 
 /// Forget all input, so that the document ends here in the usual way.

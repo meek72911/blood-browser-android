@@ -29,7 +29,8 @@ public final class MainActivity extends Activity {
     private int page=0,desired=0,pageHeight=0,epoch=1,serial=0,pending=0,pendingEpoch=0,pendingStart;
     private boolean bound,waiting,closed,decodeOutstanding;
     private int tapToken,hitToken,hitRequest,hitNavigation;
-    private boolean requestedForm,protectRequest;
+    private boolean requestedForm,requestedImage,protectRequest,loadingImage;
+    private int imageFrame=-1;
     private android.app.AlertDialog searchDialog;
     private void closeSearch(){
         android.app.AlertDialog d=searchDialog;
@@ -87,6 +88,8 @@ public final class MainActivity extends Activity {
                             if(closed||gen!=pending||!waiting||epoch!=e){if(result!=null)result.recycle();dropped++;if(!closed&&waiting&&gen==pending){waiting=false;ui.removeCallbacks(watchdog);}if(!closed&&!waiting&&remote!=null)requestIfNeeded(true,scrollDirection);return;}
                             waiting=false;ui.removeCallbacks(watchdog);
                             if(result==null){status.setText(failure);return;}
+                            // Drop old bitmap tiles only when the replacement viewport is ready.
+                            if(gen==imageFrame)while(cacheCount>0)removeTile(cacheCount-1);
                             pageHeight=ph;desired=p.clampScroll(ph,desired);
                             insertFrame(new Frame(result,p,start,ph,e));updateVisible();workerMs=work;totalMs=SystemClock.elapsedRealtime()-sentAt;decodeMs=decodeTime;renderCount++;
                             viewport.invalidate();showStatus();
@@ -301,7 +304,7 @@ public final class MainActivity extends Activity {
         activate();
     }
     @Override protected void onSaveInstanceState(Bundle b){persist();b.putString(SESSION,(privateMode()?normal:browser).encode());super.onSaveInstanceState(b);}
-    @Override protected void onPause(){resumed=false;tapToken++;closeSearch();super.onPause();}
+    @Override protected void onPause(){resumed=false;tapToken++;closeSearch();if(loadingImage){cancelFetch();updateChrome();}super.onPause();}
     @Override protected void onStop(){discardExternal();stopGestureMetrics();cancelRenderTick();if(liveCancel!=null){cancelFetch();updateChrome();status.setText("Request canceled while app backgrounded.");}persist();super.onStop();}
     private android.graphics.drawable.GradientDrawable surface(int color,int line,int radius){
         android.graphics.drawable.GradientDrawable bg=new android.graphics.drawable.GradientDrawable();
@@ -324,7 +327,7 @@ public final class MainActivity extends Activity {
         catch(java.io.IOException e){cancelFetch();updateChrome();status.setText("Enter a public HTTPS address or search words. Use search: for ambiguous text.");}
     }
     private void hideKeyboard(){((InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(address.getWindowToken(),0);address.clearFocus();}
-    private void cancelFetch(){protectRequest=false;liveRequest++;if(fetchTimeout!=null){ui.removeCallbacks(fetchTimeout);fetchTimeout=null;}if(liveCancel!=null){liveCancel.cancel();liveCancel=null;}if(fetchJob!=null){fetchJob.cancel(true);fetchJob=null;}fetcher.getQueue().clear();}
+    private void cancelFetch(){loadingImage=false;protectRequest=false;liveRequest++;if(fetchTimeout!=null){ui.removeCallbacks(fetchTimeout);fetchTimeout=null;}if(liveCancel!=null){liveCancel.cancel();liveCancel=null;}if(fetchJob!=null){fetchJob.cancel(true);fetchJob=null;}fetcher.getQueue().clear();}
     private String routeTitle(int id){return id==BrowserState.LIVE?"example.com":Pages.TITLES[id];}
     private String entryTitle(BrowserState.Entry e){return e.route==BrowserState.LIVE?RouteGate.label(e.url):Pages.TITLES[e.route];}
     private String title(){return entryTitle(browser.active().current());}
@@ -360,16 +363,22 @@ public final class MainActivity extends Activity {
             try{
                 SecureHttps.Page response=SecureHttps.fetch(approved.url.toASCIIString(),cancellation,approved);
                 byte[] bytes=NetworkDocument.html(response.contentType,response.text);String finalUrl=response.url.toASCIIString();
-                ui.post(()->commitNetwork(gen,target,finalUrl,bytes,response.noStore));
+                boolean imageAllowed=!response.hasCsp&&response.contentType.split(";",2)[0].trim().equalsIgnoreCase("text/html")
+                    &&response.url.getRawQuery()==null&&approved.url.getRawQuery()==null;
+                ui.post(()->commitNetwork(gen,target,finalUrl,bytes,response.noStore,imageAllowed));
             }catch(Exception e){final String reason=NetworkDocument.failure(e);ui.post(()->{if(!closed&&gen==liveRequest){cancelFetch();updateChrome();status.setText(reason+" Prior page retained.");}});}
         });}catch(RejectedExecutionException e){cancelFetch();updateChrome();status.setText("Previous resolver busy. Try again later.");}
     }
     private void commitNetwork(int gen,BrowserState.Tab target,String finalUrl,byte[] bytes,boolean noStore){
+        commitNetwork(gen,target,finalUrl,bytes,noStore,false);
+    }
+    private void commitNetwork(int gen,BrowserState.Tab target,String finalUrl,byte[] bytes,boolean noStore,boolean imageAllowed){
         if(closed||gen!=liveRequest||browser.active()!=target||liveCancel==null)return;
         saveScroll();
         boolean committed=browser.navigateNetwork(finalUrl,bytes,protectRequest||noStore);
         cancelFetch();
         if(!committed){updateChrome();status.setText("Response rejected. Prior page retained.");return;}
+        target.current().imageEligible=imageAllowed&&!privateMode()&&!target.current().noStore;
         activate();
         if(remote==null){if(bound){unbindService(connection);bound=false;}connect();}
     }
@@ -430,21 +439,22 @@ public final class MainActivity extends Activity {
         if(cx<0||cy<0)return;
         lookup(false,cx,cy);
     }
-    private void lookup(boolean form,int cx,int cy){
+    private void lookup(boolean form,int cx,int cy){lookup(form,cx,cy,false);}
+    private void lookup(boolean form,int cx,int cy,boolean image){
         if(closed||isLocal()||liveHtml==null||liveCancel!=null||remote==null||remote!=lastRenderer||
            frame==null||frame.epoch!=epoch||waiting||decodeOutstanding||desired!=visibleY||visibleY!=frame.start){
-            if(form)status.setText("Wait for the page to finish rendering.");
+            if(form||image)status.setText("Wait for the page to finish rendering.");
             return;
         }
         ViewportPlan p=frame.plan;
-        requestedForm=form;
+        requestedForm=form;requestedImage=image;
         hitToken=tapToken;hitNavigation=liveRequest;hitRequest=++serial;
         pending=hitRequest;pendingEpoch=epoch;pendingStart=visibleY;waiting=true;
         Bundle b=new Bundle();
         b.putInt(RenderService.GEN,pending);b.putInt(RenderService.DOC,epoch);b.putInt(RenderService.PAGE,page);
         b.putInt(RenderService.W,p.cssW);b.putInt(RenderService.H,p.cssH);b.putInt(RenderService.SCALE,p.scaleQ);
         b.putInt(RenderService.Y,visibleY);b.putInt(RenderService.TAP_X,cx);b.putInt(RenderService.TAP_Y,cy);
-        Message m=Message.obtain(null,form?RenderService.SEARCH_FORM:RenderService.HIT);m.setData(b);m.replyTo=receiver;
+        Message m=Message.obtain(null,image?RenderService.IMAGE_REF:form?RenderService.SEARCH_FORM:RenderService.HIT);m.setData(b);m.replyTo=receiver;
         try{remote.send(m);ui.removeCallbacks(watchdog);ui.postDelayed(watchdog,15000);}
         catch(RemoteException ex){waiting=false;remote=null;status.setText("Renderer disconnected. Reload.");}
     }
@@ -459,7 +469,9 @@ public final class MainActivity extends Activity {
                 final byte[] raw=data.getByteArray(RenderService.HREF),html=liveHtml;
                 final String base=liveUrl;
                 final int anchor=data.getInt(RenderService.ANCHOR_Y,-1);
-                if(requestedForm){
+                if(requestedImage){
+                    reviewImage(version,token,navigation,raw);
+                }else if(requestedForm){
                     try{
                         SearchForm form=SearchForm.inspect(base,raw,data.getInt(RenderService.ACTION_BYTES,-1),
                             data.getInt(RenderService.NAME_BYTES,-1));
@@ -495,6 +507,63 @@ public final class MainActivity extends Activity {
             }
         }catch(RuntimeException invalid){waiting=false;ui.removeCallbacks(watchdog);}
         if(!waiting)requestIfNeeded(true,scrollDirection);
+    }
+    private boolean imagePage(){
+        BrowserState.Entry entry=browser.active().current();
+        return !privateMode()&&!isLocal()&&entry.imageEligible&&!entry.noStore&&
+                liveHtml!=null&&liveHtml==entry.html&&liveUrl!=null&&liveUrl.equals(entry.url)&&
+                remote!=null&&remote==lastRenderer;
+    }
+    private void reviewImage(int version,int token,int navigation,byte[] raw){
+        if(!imagePage()||!formCurrent(version,token,navigation))return;
+        final RouteGate.Approved target;
+        try{
+            target=ImageRequest.approve(liveUrl,raw);
+            if(!ImageRequest.declared(liveHtml,raw)||
+                TrackerBlocker.blocks(filterState(),target.url))throw new java.io.IOException();
+        }catch(java.io.IOException denied){
+            status.setText("No supported same-site image on this page.");return;
+        }
+        final Messenger owner=remote;
+        closeSearch();
+        android.app.AlertDialog confirm=dialog().setTitle("Load one PNG from this site?")
+            .setMessage(target.url.toASCIIString())
+            .setPositiveButton("Load image",(d,i)->{
+                if(searchDialog!=d||!searchDialog.isShowing())return;
+                closeSearch();
+                if(formCurrent(version,token,navigation)&&imagePage()&&remote==owner&&
+                        !TrackerBlocker.blocks(filterState(),target.url))loadImage(target,version,owner);
+            }).setNegativeButton("Cancel",null).create();
+        confirm.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        searchDialog=confirm;
+        confirm.setOnDismissListener(d->{if(searchDialog==d)searchDialog=null;});
+        confirm.show();protectChoice(confirm.getButton(-1));
+        TextView text=confirm.findViewById(android.R.id.message);
+        if(text!=null)text.setTextDirection(View.TEXT_DIRECTION_LTR);
+    }
+    private void loadImage(RouteGate.Approved target,int version,Messenger owner){
+        cancelFetch();loadingImage=true;
+        final int gen=liveRequest;
+        final SecureHttps.Cancellation cancel=new SecureHttps.Cancellation();liveCancel=cancel;
+        updateChrome();status.setText("Loading PNG from "+target.origin+"…");
+        fetchTimeout=()->commitImage(gen,version,owner,null);
+        ui.postDelayed(fetchTimeout,15000);
+        try{fetchJob=fetcher.submit(()->{
+            try{
+                byte[] png=SecureHttps.fetchPng(target,cancel);
+                ui.post(()->commitImage(gen,version,owner,png));
+            }catch(Exception denied){ui.post(()->commitImage(gen,version,owner,null));}
+        });}catch(RejectedExecutionException busy){commitImage(gen,version,owner,null);}
+    }
+    private void commitImage(int gen,int version,Messenger owner,byte[] png){
+        if(closed||!loadingImage||gen!=liveRequest)return;
+        cancelFetch();updateChrome();
+        if(!resumed||isFinishing()||version!=epoch||remote!=owner||!imagePage())return;
+        if(png==null||png.length==0||png.length>12288||waiting||decodeOutstanding||frame==null||
+                frame.epoch!=epoch||desired!=visibleY||visibleY!=frame.start){
+            status.setText("Image unavailable. Page retained.");return;
+        }
+        requestIfNeeded(true,scrollDirection,png);
     }
     private boolean formCurrent(int version,int token,int navigation){
         return resumed&&incoming==null&&externalDialog==null&&linkCurrent(version,token,navigation);
@@ -713,6 +782,7 @@ public final class MainActivity extends Activity {
         rows.add("Reading view and find");actions.add(this::showReader);
         if(!isLocal()&&liveHtml!=null){
             rows.add("Search form on this page");actions.add(()->lookup(true,-1,-1));
+            if(imagePage()) {rows.add("Load page image");actions.add(()->lookup(false,-1,-1,true));}
         }
         rows.add("Home");actions.add(()->navigate(0));
         rows.add("Local pages");actions.add(this::localPages);
@@ -878,9 +948,10 @@ public final class MainActivity extends Activity {
         cache[cacheCount++]=newFrame;frame=newFrame;rebuildCoverage();
     }
     private int nextStart(int direction){return coverage.request(desired,direction,canStitch());}
-    private void requestIfNeeded(boolean force,int direction){
+    private void requestIfNeeded(boolean force,int direction){requestIfNeeded(force,direction,null);}
+    private void requestIfNeeded(boolean force,int direction,byte[] png){
         if(closed||remote==null||plan==null||decodeOutstanding)return;
-        int start=nextStart(direction);
+        int start=png==null?nextStart(direction):visibleY;
         if(start<0)return;
         if(waiting){if(pendingEpoch!=epoch||pendingStart!=start)coalesced++;return;}
         int req=++serial;pending=req;pendingEpoch=epoch;pendingPlan=plan;pendingStart=start;waiting=true;sentAt=SystemClock.elapsedRealtime();
@@ -888,7 +959,8 @@ public final class MainActivity extends Activity {
         boolean open=frame==null||lastRenderer!=remote;
         b.putBoolean(RenderService.OPEN,open);b.putInt(RenderService.DOC,epoch);
         if(open&&!isLocal()){if(liveHtml==null){waiting=false;status.setText("Page body no longer cached. Press Go or Reload to fetch it.");return;}b.putByteArray(RenderService.HTML,liveHtml);}
-        Message msg=Message.obtain(null,RenderService.RENDER);msg.setData(b);msg.replyTo=receiver;
+        if(png!=null){imageFrame=req;b.putByteArray(RenderService.HTML,png);}
+        Message msg=Message.obtain(null,png==null?RenderService.RENDER:RenderService.IMAGE_SET);msg.setData(b);msg.replyTo=receiver;
         try{remote.send(msg);lastRenderer=remote;ui.removeCallbacks(watchdog);ui.postDelayed(watchdog,15000);}catch(RemoteException ex){waiting=false;remote=null;status.setText("Renderer disconnected. Reload.");}
     }
     private void showStatus(){

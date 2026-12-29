@@ -14,6 +14,8 @@ extern service SealedTransport {
 // op8 SEARCH takes no extra fields or bytes. Success returns UTF-8 action
 // followed by field name, with [action bytes,name bytes,0,0] metadata.
 // status of Session operations preserved. reply copies slices synchronously, never retains them.
+// op9 IMAGE_REF uses zero arguments. Return 1..2048 untrusted UTF8 DOM src bytes and four zeros.
+// op10 INSERT_IMAGE takes a 1..12288 byte PNG after discovery. Status only, no output.
 // One owner thread enters this export once; no global state or cross-thread mutation.
 // Each PAINT lends the checked bitmap pixels to reply only until it returns.
 // Control replies use their own bounded bytes. The host enforces deadlines.
@@ -88,12 +90,22 @@ pub fn session_loop(ctx:std.ffi.Ptr<u8>) -> i32 needs {SealedTransport} {
                 output=Vec.filled(2048,0u8)
                 rc=s.search(gen,mut output,mut meta)
             }
+        } else if op==9 {
+            if len!=0 || w!=0 || h!=0 || q!=0 || y!=0 {rc=-1}
+            else {
+                output=Vec.filled(2048,0u8)
+                rc=s.image_ref(gen,mut output)
+                for i in 0..4 {meta[i]=0}
+            }
+        } else if op==10 {
+            if len==0 || len>12288 || w!=0 || h!=0 || q!=0 || y!=0 {rc=-1}
+            else {rc=s.insert_image(gen,html[0..len])}
         } else if op==5 {
             if len!=0 || w!=0 || h!=0 || q!=0 || y!=0 {return -21}
             if SealedTransport.reply(ctx,gen,seq,0,[],[])!=0 {return -22}
             return 0
         } else {rc=-1}
-        if (op==2 || op==6 || op==7 || op==8) && rc>0 {
+        if (op==2 || op==6 || op==7 || op==8 || op==9) && rc>0 {
             if rc.to_u64()>output.len() || rc>12000000 {return -23}
             if SealedTransport.reply(ctx,gen,seq,rc,meta,output[0..rc.to_u64()])!=0 {return -22}
         } else {

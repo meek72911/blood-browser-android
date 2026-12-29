@@ -13,7 +13,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.security.GeneralSecurityException;
 import javax.net.ssl.*;
 
-/** Narrow user-initiated HTTPS GET adapter. No cookies, credentials, proxy, JS or assets. */
+/** Narrow user-initiated HTTPS GET adapter. Documents and opt-in PNG. No cookies, credentials, proxy or JS. */
 public final class SecureHttps {
     public static final int MAX_BODY=64*1024, MAX_HEADER=32768, MAX_URL=4096, MAX_REDIRECTS=3;
     static final int MAX_LINE=4096, MAX_HEADERS=128, TIMEOUT_MS=15000;
@@ -47,12 +47,15 @@ public final class SecureHttps {
         public final String contentType, text;
         /** Ephemeral navigation. A false value grants no HTTP cache permission. */
         public final boolean noStore;
+        /** Any enforcing or report-only header on the document redirect chain. */
+        public final boolean hasCsp;
         final ResponsePolicy policy;
         private Page(URI u,Response response){
             url=u;
             contentType=response.contentType;
             text=response.text;
             noStore=response.noStore;
+            hasCsp=response.hasCsp;
             policy=response.policy;
         }
     }
@@ -387,57 +390,86 @@ public final class SecureHttps {
     static Page fetch(String url,Cancellation cancel,Approval approval,CacheSession session) throws IOException {
         if(approval==null)throw bad("explicit route approval required");
         URI current=validate(approval.initial(url).toASCIIString());
+        return transfer(cancel,context->{
+            URI target=current;
+            boolean inheritedNoStore=false,inheritedCsp=false;
+            for(int hop=0;hop<=MAX_REDIRECTS;hop++){
+                final boolean ephemeral=inheritedNoStore,csp=inheritedCsp;
+                final CacheProbe probe=CacheProbe.start(session,target,hop);
+                Response r=exchange(context,target,cancel,false,in->parse(in,ephemeral,csp,
+                    probe,System::currentTimeMillis));
+                if(r.location==null)return r.page(target);
+                if(hop==MAX_REDIRECTS)throw bad("redirect limit");
+                URI transportTarget=redirect(target,r.location);
+                URI approvedTarget=approval.redirect(target,r.location,hop+1);
+                if(!transportTarget.toASCIIString().equals(approvedTarget.toASCIIString()))throw bad("route-policy disagreement");
+                inheritedNoStore=carryPrivacy(r.noStore,approvedTarget);
+                inheritedCsp=r.hasCsp;
+                target=transportTarget;
+            }
+            throw bad("redirect limit");
+        });
+    }
+
+    static byte[] fetchPng(RouteGate.Approved approved,Cancellation cancel)throws IOException{
+        URI target=ImageRequest.checked(approved);
+        return transfer(cancel,context->exchange(context,target,cancel,true,SecureHttps::parsePng));
+    }
+    private interface Transfer<T>{T run(SSLContext context)throws IOException;}
+    private interface Reader<T>{T read(InputStream input)throws IOException;}
+    private static <T> T transfer(Cancellation cancel,Transfer<T> operation)throws IOException{
+        if(cancel==null)throw bad("missing cancellation");
         if(!ACTIVE.compareAndSet(false,true))throw bad("another fetch active");
         ScheduledFuture<?> deadline=null;
-        try {
+        try{
             cancel.start();
             deadline=TIMER.schedule(cancel::cancel,TIMEOUT_MS,TimeUnit.MILLISECONDS);
             SSLContext context;
-            try{context=SSLContext.getInstance("TLS");context.init(null,null,null);}
+            try{context=SSLContext.getInstance("TLS");context.init(new KeyManager[0],null,null);}
             catch(GeneralSecurityException e){throw bad("platform TLS unavailable");}
-            // History policy is conservative across redirects and local to this navigation.
-            boolean inheritedNoStore=false;
-            for(int hop=0;hop<=MAX_REDIRECTS;hop++){
+            T result=operation.run(context);
+            cancel.check();
+            return result;
+        }finally{if(deadline!=null)deadline.cancel(false);ACTIVE.set(false);}
+    }
+    static byte[] request(URI target,boolean png)throws IOException{
+        if(png)target=ImageRequest.checked(new RouteGate.Approved(target));
+        String path=target.getRawPath();
+        if(path==null||path.isEmpty())path="/";
+        if(target.getRawQuery()!=null)path+="?"+target.getRawQuery();
+        String accept=png?"image/png\r\nAccept-Encoding: identity":"text/html, text/plain;q=0.9\r\nAccept-Encoding: gzip, identity";
+        String wire="GET "+path+" HTTP/1.1\r\nHost: "+target.getHost().toLowerCase(Locale.ROOT)+
+                    "\r\nAccept: "+accept+"\r\nUser-Agent: BloodBrowser/0.8 (Android)\r\nConnection: close\r\n\r\n";
+        return wire.getBytes(StandardCharsets.US_ASCII);
+    }
+    private static <T> T exchange(SSLContext context,URI target,Cancellation cancel,boolean png,Reader<T> reader)throws IOException{
+        cancel.check();
+        byte[] bytes=request(target,png);
+        String host=target.getHost().toLowerCase(Locale.ROOT);
+        Socket raw=connect(resolve(host,cancel),cancel);
+        try{
+            InetAddress peer=raw.getInetAddress();
+            SSLSocket tls=(SSLSocket)context.getSocketFactory().createSocket(raw,host,443,true);
+            try{
+                // Keep raw socket tracked so cancellation does not wait for TLS close-notify.
                 cancel.check();
-                String host=current.getHost().toLowerCase(Locale.ROOT);
-                Socket raw=connect(resolve(host,cancel),cancel); // one lookup per hop
-                try{
-                    InetAddress peer=raw.getInetAddress();
-                    SSLSocket tls=(SSLSocket)context.getSocketFactory().createSocket(raw,host,443,true);
-                    try {
-                        // Keep raw socket tracked: cancellation closes transport without waiting for TLS close-notify.
-                        cancel.check();
-                        startTls(tls,host);
-                        if(!peer.equals(tls.getInetAddress()))throw bad("TLS peer mismatch");
-                        cancel.check();
-                        String path=current.getRawPath(); if(path==null||path.isEmpty())path="/";
-                        if(current.getRawQuery()!=null)path+="?"+current.getRawQuery();
-                        String request="GET "+path+" HTTP/1.1\r\nHost: "+host+"\r\nAccept: text/html, text/plain;q=0.9\r\nAccept-Encoding: gzip, identity\r\nUser-Agent: BloodBrowser/0.8 (Android)\r\nConnection: close\r\n\r\n";
-                        CacheProbe probe=session==null?null:CacheProbe.start(session,current,hop);
-                        tls.getOutputStream().write(request.getBytes(StandardCharsets.US_ASCII));tls.getOutputStream().flush();
-                        Response r=parse(tls.getInputStream(),inheritedNoStore,probe,System::currentTimeMillis);
-                        cancel.check();
-                        if(r.location!=null){
-                            if(hop==MAX_REDIRECTS)throw bad("redirect limit");
-                            URI transportTarget=redirect(current,r.location);
-                            URI approvedTarget=approval.redirect(current,r.location,hop+1);
-                            if(!transportTarget.toASCIIString().equals(approvedTarget.toASCIIString()))throw bad("route-policy disagreement");
-                            inheritedNoStore=carryPrivacy(r.noStore,approvedTarget);
-                            current=transportTarget; continue;
-                        }
-                        return r.page(current);
-                    } finally { close(tls); }
-                } finally {close(raw);cancel.detach();}
-            }
-            throw bad("redirect limit");
-        } finally {if(deadline!=null)deadline.cancel(false);ACTIVE.set(false);}
+                startTls(tls,host);
+                if(!peer.equals(tls.getInetAddress()))throw bad("TLS peer mismatch");
+                cancel.check();
+                tls.getOutputStream().write(bytes);
+                tls.getOutputStream().flush();
+                T result=reader.read(tls.getInputStream());
+                cancel.check();
+                return result;
+            }finally{close(tls);}
+        }finally{close(raw);cancel.detach();}
     }
     static final class Response {
         final String location,contentType,text;
-        final boolean noStore;
+        final boolean noStore,hasCsp;
         final ResponsePolicy policy;
-        Response(String l,String c,String t,boolean sensitive,ResponsePolicy policy){
-            location=l;contentType=c;text=t;noStore=sensitive;this.policy=policy;
+        Response(String l,String c,String t,boolean sensitive,boolean csp,ResponsePolicy policy){
+            location=l;contentType=c;text=t;noStore=sensitive;hasCsp=csp;this.policy=policy;
         }
         Page page(URI current){
             if(location!=null)throw new IllegalStateException("Uncommitted redirect");
@@ -522,35 +554,25 @@ public final class SecureHttps {
         return parse(input,inheritedNoStore,null,System::currentTimeMillis);
     }
     static Response parse(InputStream input,boolean inheritedNoStore,CacheProbe probe,LongSupplier wallMillis) throws IOException {
+        return parse(input,inheritedNoStore,false,probe,wallMillis);
+    }
+    static Response parse(InputStream input,boolean inheritedNoStore,boolean inheritedCsp,CacheProbe probe,LongSupplier wallMillis)throws IOException{
         if(probe!=null){
             if(probe.used)probe=null;
             else probe.used=true;
         }
-        boolean noStore=inheritedNoStore;
         Framing f=new Framing(input);
-        String status=f.line();
-        if(!status.matches("HTTP/1\\.[01] [0-9]{3}(?: [ -~]*)?"))throw bad("status line");
-        int code=Integer.parseInt(status.substring(9,12));
-        Map<String,String> h=new HashMap<>();
-        for(int i=0;;i++){
-            String line=f.line();if(line.isEmpty())break;
-            if(i>=MAX_HEADERS)throw bad("header count");
-            int colon=line.indexOf(':');if(colon<1)throw bad("header syntax");
-            String name=line.substring(0,colon).toLowerCase(Locale.ROOT);
-            if(!name.matches("[!#$%&'*+.^_`|~0-9a-z-]+"))throw bad("header name");
-            String value=line.substring(colon+1).trim();
-            if(probe!=null)probe.header(name,value);
-            if("cache-control".equals(name)&&!noStore)noStore=requiresNoStore(value);
-            if(Arrays.asList("content-length","transfer-encoding","content-type","content-encoding","location").contains(name)&&h.put(name,value)!=null)
-                throw bad("duplicate critical header");
-        }
+        Headers headers=new Headers(f,probe);
+        int code=headers.code;
+        Map<String,String> h=headers.fields;
+        boolean noStore=inheritedNoStore||headers.noStore,hasCsp=inheritedCsp||headers.hasCsp;
         String cl=h.get("content-length"),te=h.get("transfer-encoding"),enc=h.get("content-encoding");
         if(cl!=null&&te!=null)throw bad("ambiguous framing");
         boolean gzip="gzip".equalsIgnoreCase(enc);
         if(enc!=null&&!gzip&&!"identity".equalsIgnoreCase(enc))throw bad("unsupported content encoding");
         if(code==301||code==302||code==303||code==307||code==308){
             String loc=h.get("location"); if(loc==null||loc.isEmpty()||loc.length()>MAX_URL)throw bad("redirect location");
-            return new Response(loc,null,null,noStore,ResponsePolicy.DISABLED);
+            return new Response(loc,null,null,noStore,hasCsp,ResponsePolicy.DISABLED);
         }
         if(code!=200)throw bad("response code "+code);
         String contentType=h.get("content-type");
@@ -591,6 +613,52 @@ public final class SecureHttps {
         catch(CharacterCodingException e){throw bad("invalid UTF-8");}
         ResponsePolicy policy=probe==null?ResponsePolicy.DISABLED:
             probe.finish(noStore,cl!=null||te!=null,wallMillis.getAsLong());
-        return new Response(null,contentType,text,noStore,policy);
+        return new Response(null,contentType,text,noStore,hasCsp,policy);
+    }
+    private static final class Headers {
+        final int code;
+        final Map<String,String> fields=new HashMap<>();
+        boolean noStore,hasCsp,unsafeImage;
+        Headers(Framing f,CacheProbe probe)throws IOException{
+            String status=f.line();
+            if(!status.matches("HTTP/1\\.[01] [0-9]{3}(?: [ -~]*)?"))throw bad("status line");
+            code=Integer.parseInt(status.substring(9,12));
+            for(int i=0;;i++){
+                String line=f.line();if(line.isEmpty())break;
+                if(i>=MAX_HEADERS)throw bad("header count");
+                int colon=line.indexOf(':');if(colon<1)throw bad("header syntax");
+                String name=line.substring(0,colon).toLowerCase(Locale.ROOT);
+                if(!name.matches("[!#$%&'*+.^_`|~0-9a-z-]+"))throw bad("header name");
+                String value=line.substring(colon+1).trim();
+                if(probe!=null)probe.header(name,value);
+                if(name.equals("content-security-policy")||name.equals("content-security-policy-report-only"))hasCsp=true;
+                if(name.equals("content-range")||name.equals("trailer")||name.equals("content-disposition"))unsafeImage=true;
+                if("cache-control".equals(name)&&!noStore)noStore=requiresNoStore(value);
+                if(Arrays.asList("content-length","transfer-encoding","content-type","content-encoding","location").contains(name)&&fields.put(name,value)!=null)
+                    throw bad("duplicate critical header");
+            }
+        }
+    }
+    static final int MAX_PNG=12288;
+    // Single close-delimited connection with mandatory length and no trailing data.
+    // Signature only. Structural validation, dimensions and decoding belong to the isolated renderer.
+    static byte[] parsePng(InputStream input)throws IOException{
+        Framing f=new Framing(input);
+        Headers headers=new Headers(f,null);
+        Map<String,String> h=headers.fields;
+        String length=h.get("content-length");
+        if(headers.code!=200||headers.unsafeImage||h.containsKey("location")||
+           h.containsKey("transfer-encoding")||h.containsKey("content-encoding")||
+           !"image/png".equalsIgnoreCase(h.get("content-type"))||
+           length==null||!length.matches("[1-9][0-9]{0,4}"))throw bad("unsupported PNG response");
+        int size=Integer.parseInt(length);
+        byte[] signature={(byte)137,80,78,71,13,10,26,10};
+        if(size<signature.length||size>MAX_PNG)throw bad("PNG size");
+        ByteArrayOutputStream out=new ByteArrayOutputStream(size);
+        f.exact(out,size);
+        byte[] bytes=out.toByteArray();
+        for(int i=0;i<signature.length;i++)if(bytes[i]!=signature[i])throw bad("PNG signature");
+        if(f.in.read()!=-1)throw bad("unexpected PNG framing");
+        return bytes;
     }
 }

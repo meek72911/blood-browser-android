@@ -375,7 +375,11 @@ priv fn is_attr_byte(c: u8) -> bool { c > ' ' && c != '>' && c != '/' && c != '=
 @inline
 priv fn first_time(mut p: Parser, a: base.Atom) -> bool {
     while a.ix >= p.seen.len() { p.seen.push(0) }
-    if p.seen[a.ix] == p.tag_serial { return false }
+    if p.seen[a.ix] == p.tag_serial {
+        // Flag ambiguity for optional resource discovery. Keep the first attribute as usual.
+        if a==base.atom.SRC || a==base.atom.WIDTH || a==base.atom.HEIGHT { p.duplicate_image_attr=true }
+        return false
+    }
     p.seen[a.ix] = p.tag_serial
     true
 }
