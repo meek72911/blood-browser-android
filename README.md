@@ -1,6 +1,6 @@
 # Blood Browser for Android
 
-This is an experimental ARM64 browser for small, public static documents. It is a source snapshot of Android 0.9.4. **Do not use it for accounts, secrets or everyday browsing.** It has no page JavaScript, general form support, general remote subresource loader, general cookie support, durable HTTP cache, media playback, background download manager or third-party extensions. Public Android browsing and device frame pacing have yet to be verified.
+This is an experimental ARM64 browser for small, public static documents. It is a source snapshot of Android 0.9.5. **Do not use it for accounts, secrets or everyday browsing.** It has no page JavaScript, general form support, general remote subresource loader, general cookie support, durable HTTP cache, media playback, background download manager or third-party extensions. Public Android browsing and device frame pacing have yet to be verified.
 
 The isolated rendering service uses Blood for HTML, CSS, layout, font shaping, retained scene painting, text-link detection, section targets, simple search discovery and a restricted inline PNG or separately approved small PNGs. Android Java handles the Activity, tabs, prompts, public HTTPS policy, platform TLS, optional encrypted sessions and bitmap presentation. A small C bridge carries bounded commands over JNI. There is no WebView or remote image service.
 
@@ -73,3 +73,7 @@ Hit testing also handles a narrow class of nonpainting overlays that cannot inte
 In a normal tab with the encrypted cache off, enter an eligible public HTTPS address directly and choose **Temporary site session**. The separate plain-text panel can use a restricted set of first-party session cookies. Confirm every request, including reloads. Leaving the Activity ends the session. No account login, password entry, persistent sign-in or tracking protection guarantee. See [conditions, tests and limitations](docs/TEMPORARY-SESSION.md).
 
 Upstream notices reproduce the original relative paths. Some paths refer to packages or corpora omitted from this snapshot. See the included font, AVIF and Blood notices under [notices](notices/).
+
+## Grouping tabs
+
+Open **Tabs → Manage tab groups** to create a name for the current tab, move it to an existing group or edit its current group. The list puts tabs from the same group together. Ungrouping leaves every tab open. [Storage limits and migration](docs/TAB-GROUPS.md) describe when names can survive a restart.

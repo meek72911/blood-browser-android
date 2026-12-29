@@ -11,6 +11,8 @@ final class BrowserState {
  static final class Tab{
   final ArrayList<Entry> history=new ArrayList<>();
   int at=0;
+  private String group="";
+  String group(){return group;}
   Tab(){history.add(new Entry(0,0));}
   Entry current(){return history.get(at);}
   void discardTransient(){
@@ -144,10 +146,56 @@ final class BrowserState {
   if(urls.size()>MAX_BOOKMARKS)throw new IOException("Too many bookmarks");
   return urls.toArray(new String[0]);
  }
+ // Empty means ungrouped. Labels never enter the route-only v1 preferences.
+ static String groupLabel(String input){
+  if(input==null||input.length()>80)return null;
+  String label=java.text.Normalizer.normalize(input,java.text.Normalizer.Form.NFC);
+  if(label.isEmpty()||label.codePointCount(0,label.length())>32)return null;
+  boolean visible=false;
+  for(int i=0;i<label.length();){
+   int cp=label.codePointAt(i),kind=Character.getType(cp);
+   if(Character.isISOControl(cp)||kind==Character.FORMAT||kind==Character.SURROGATE||
+      kind==Character.LINE_SEPARATOR||kind==Character.PARAGRAPH_SEPARATOR||
+      kind==Character.UNASSIGNED||cp==0xfffd||cp==0x2800||cp==0x3164||
+      cp==0x115f||cp==0x1160||cp==0xffa0)return null;
+   if(Character.isWhitespace(cp)||Character.isSpaceChar(cp)){
+    if(cp!=' '||i==0||i==label.length()-1)return null;
+   }else if(kind!=Character.NON_SPACING_MARK&&kind!=Character.ENCLOSING_MARK&&
+            kind!=Character.COMBINING_SPACING_MARK)visible=true;
+   i+=Character.charCount(cp);
+  }
+  return visible?label:null;
+ }
+ String[] groups(){
+  java.util.LinkedHashSet<String> names=new java.util.LinkedHashSet<>();
+  for(Tab tab:tabs)if(!tab.group.isEmpty())names.add(tab.group);
+  return names.toArray(new String[0]);
+ }
+ boolean groupCurrent(String name,boolean create){
+  String label=groupLabel(name);
+  if(label==null||create==java.util.Arrays.asList(groups()).contains(label))return false;
+  active().group=label;return true;
+ }
+ void leaveGroup(){active().group="";}
+ boolean changeGroup(String name,boolean dissolve){
+  String existing=active().group;
+  if(existing.isEmpty())return false;
+  String label=dissolve?"":groupLabel(name);
+  if(label==null||java.util.Arrays.asList(groups()).contains(label))return false;
+  for(Tab t:tabs)if(t.group.equals(existing))t.group=label;
+  return true;
+ }
+ int[] groupOrder(){
+  int[] order=new int[tabs.size()];int i=0;
+  for(String label:groups())for(int j=0;j<size();j++)if(tab(j).group.equals(label))order[i++]=j;
+  for(int j=0;j<size();j++)if(tab(j).group.isEmpty())order[i++]=j;
+  return order;
+ }
  byte[] snapshot() throws IOException {
   ByteArrayOutputStream bytes=new ByteArrayOutputStream();
   DataOutputStream out=new DataOutputStream(bytes);
-  out.writeInt(0x42425331);out.writeUTF(encode());out.writeByte(webMarks.size());
+  boolean grouped=groups().length!=0;
+  out.writeInt(grouped?0x42425332:0x42425331);out.writeUTF(encode());out.writeByte(webMarks.size());
   for(String url:webMarks)out.writeUTF(url);
   for(Tab tab:tabs){
    // The only transient item allowed in a tab is its active entry.
@@ -162,13 +210,15 @@ final class BrowserState {
     if(e.route==LIVE)out.writeUTF(e.url);
    }
   }
+  if(grouped)for(Tab tab:tabs)out.writeUTF(tab.group);
   if(bytes.size()>MAX_SNAPSHOT)throw new IOException("Session size");
   return bytes.toByteArray();
  }
  static BrowserState restore(byte[] bytes) throws IOException {
   if(bytes==null||bytes.length>MAX_SNAPSHOT)throw new IOException("Session size");
   DataInputStream in=new DataInputStream(new ByteArrayInputStream(bytes));
-  if(in.readInt()!=0x42425331)throw new IOException("Unknown format");
+  int format=in.readInt();
+  if(format!=0x42425331&&format!=0x42425332)throw new IOException("Unknown format");
   String local=in.readUTF();BrowserState state=decode(local);
   if(!local.equals(state.encode()))throw new IOException("Local state");
   int marks=in.readUnsignedByte();
@@ -189,6 +239,18 @@ final class BrowserState {
     if(route==LIVE){e.url=in.readUTF();RouteGate.absolute(e.url);}
     tab.history.add(e);
    }
+  }
+  if(format==0x42425332){
+   for(Tab t:state.tabs){
+    int length=in.readUnsignedShort();
+    if(length>240||length>in.available())throw new IOException("Group size");
+    byte[] encoded=new byte[2+length];encoded[1]=(byte)length;
+    in.readFully(encoded,2,length);
+    String label=new DataInputStream(new ByteArrayInputStream(encoded)).readUTF();
+    if(!label.isEmpty()&&!label.equals(groupLabel(label)))throw new IOException("Group name");
+    t.group=label;
+   }
+   if(state.groups().length==0||!java.util.Arrays.equals(bytes,state.snapshot()))throw new IOException("Group encoding");
   }
   if(in.read()!=-1||!local.equals(state.encode()))throw new IOException("Inconsistent state");
   return state;

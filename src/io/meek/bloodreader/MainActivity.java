@@ -241,7 +241,7 @@ public final class MainActivity extends Activity {
         incoming=ExternalNavigation.inspect(intent,getPackageName());
     }
     @Override protected void onNewIntent(Intent intent){
-        super.onNewIntent(intent);addressEpoch++;address.invalidateSource();endSite();dismissValidation();if(runningValidation!=null){cancelFetch();updateChrome();}closeSearch();tapToken++;
+        super.onNewIntent(intent);dismissTabs();addressEpoch++;address.invalidateSource();endSite();dismissValidation();if(runningValidation!=null){cancelFetch();updateChrome();}closeSearch();tapToken++;
         setIntent(new Intent(Intent.ACTION_MAIN));
         inspectExternal(intent);
         offerExternal();
@@ -342,7 +342,7 @@ public final class MainActivity extends Activity {
         android.app.AlertDialog.Builder d=dialog().setTitle("Encrypted web tabs")
             .setNegativeButton("Cancel",null);
         if(remember||exists){
-            d.setMessage("Forget saved web addresses, history and web bookmarks on this device? Open tabs stay in memory. Local pages are kept.")
+            d.setMessage("Forget saved web addresses, history, group names and web bookmarks on this device? Open tabs stay in memory. Local pages are kept.")
              .setPositiveButton("Forget", (x,y)->{
                 cancelFetch();updateChrome();revokeCache(false);remember=false;browser.clearWebBookmarks();refreshSuggestions();
                 SessionStore.IO.execute(()->{
@@ -352,7 +352,7 @@ public final class MainActivity extends Activity {
                 });
              });
             if(!remember)d.setNeutralButton("Restore tabs",(x,y)->{cancelFetch();hideKeyboard();restoreWeb();});
-        }else d.setMessage("Remember normal tabs, including full URLs, searches and web bookmarks, encrypted on this device. No page bodies. Restored pages wait for Reload.")
+        }else d.setMessage("Remember normal tabs, including full URLs, searches, group names and web bookmarks, encrypted on this device. No page bodies. Restored pages wait for Reload.")
             .setPositiveButton("Enable",(x,y)->{remember=true;persist();status.setText("Saving encrypted tabs…");});
         d.show();
     }
@@ -375,7 +375,7 @@ public final class MainActivity extends Activity {
             status.setText("Check cache cleanup in the menu. Files may remain.");
     }
     @Override protected void onSaveInstanceState(Bundle b){persist();b.putString(SESSION,(privateMode()?normal:browser).encode());super.onSaveInstanceState(b);}
-    @Override protected void onPause(){addressEpoch++;address.invalidateSource();endSite();dismissValidation();if(runningValidation!=null){cancelFetch();updateChrome();}buttonListener=null;resumed=false;closeCacheOptions();tapToken++;closeSearch();if(loadingImage){cancelFetch();updateChrome();}super.onPause();}
+    @Override protected void onPause(){dismissTabs();addressEpoch++;address.invalidateSource();endSite();dismissValidation();if(runningValidation!=null){cancelFetch();updateChrome();}buttonListener=null;resumed=false;closeCacheOptions();tapToken++;closeSearch();if(loadingImage){cancelFetch();updateChrome();}super.onPause();}
     @Override protected void onStop(){revokeCache(false);downloads.onStop();discardExternal();stopGestureMetrics();cancelRenderTick();if(liveCancel!=null){cancelFetch();updateChrome();status.setText("Request canceled while app backgrounded.");}persist();super.onStop();}
     private android.graphics.drawable.GradientDrawable surface(int color,int line,int radius){
         android.graphics.drawable.GradientDrawable bg=new android.graphics.drawable.GradientDrawable();
@@ -628,12 +628,117 @@ public final class MainActivity extends Activity {
     }
     private void choosePage(){if(!isLocal()){showLinks();return;}localPages();}
     private void localPages(){dialog().setTitle("Local Blood pages").setItems(Pages.TITLES,(dialog,which)->navigate(which)).setNegativeButton("Cancel",null).show();}
+    private android.app.AlertDialog tabDialog;
+    private void dismissTabs(){
+        android.app.AlertDialog current=tabDialog;tabDialog=null;
+        if(current!=null)current.dismiss();
+    }
+    private static String isolatedName(String label){return "\u2068"+label+"\u2069";}
+    private final class TabChoice {
+        final BrowserState profile=browser;
+        final BrowserState.Tab selected=browser.active();
+        final BrowserState.Entry document=selected.current();
+        final int version=epoch,token=tapToken,nav=liveRequest;
+        boolean current(){
+            return resumed&&!closed&&!isFinishing()&&!restoring&&version==epoch&&token==tapToken&&nav==liveRequest&&
+                browser==profile&&selected==browser.active()&&selected.current()==document&&incoming==null&&externalDialog==null&&
+                !pageCache.reserved()&&searchDialog==null&&imageReview==null;
+        }
+        boolean take(android.content.DialogInterface from){
+            if(tabDialog==null||tabDialog!=from||!tabDialog.isShowing()||!current())return false;
+            dismissTabs();return true;
+        }
+        android.app.AlertDialog open(android.app.AlertDialog.Builder builder){
+            dismissTabs();
+            android.app.AlertDialog d=builder.create();
+            tabDialog=d;
+            d.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+            View decor=d.getWindow().getDecorView();
+            decor.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
+            if(Build.VERSION.SDK_INT>=30)decor.setImportantForContentCapture(View.IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS);
+            d.setOnDismissListener(x->{if(tabDialog==d)tabDialog=null;});
+            d.show();
+            if(d.getListView()!=null)d.getListView().setFilterTouchesWhenObscured(true);
+            for(int i=-3;i<=-1;i++)if(d.getButton(i)!=null)protectChoice(d.getButton(i));
+            return d;
+        }
+        void list(){
+            int[] order=profile.groupOrder();
+            String[] rows=new String[order.length+1];
+            for(int i=0;i<order.length;i++){
+                BrowserState.Tab t=profile.tab(order[i]);
+                String group=t.group().isEmpty()?"":isolatedName(t.group())+" · ";
+                rows[i]=(t==selected?"✓ ":"")+group+(order[i]+1)+" · "+(t.current().noStore?"Not saved":entryTitle(t.current()));
+            }
+            rows[order.length]="Manage tab groups";
+            open(dialog().setTitle((privateMode()?"Private tabs ":"Tabs ")+profile.size()+"/"+BrowserState.MAX_TABS)
+                .setItems(rows,(d,i)->{
+                    if(i<0||i>=rows.length||!take(d))return;
+                    if(i==order.length)groups();else switchTab(order[i]);
+                })
+                .setPositiveButton("New tab",(d,i)->{
+                    if(!take(d))return;
+                    saveScroll();if(browser.newTab()){cancelFetch();activate();}else status.setText("Six-tab limit. Close a tab first.");
+                })
+                .setNeutralButton("Close current",(d,i)->{
+                    if(!take(d))return;
+                    saveScroll();cancelFetch();browser.closeActive();activate();
+                }).setNegativeButton("Cancel",null));
+        }
+        void changed(){persist();list();}
+        void groups(){
+            java.util.ArrayList<String> labels=new java.util.ArrayList<>();
+            java.util.ArrayList<Runnable> actions=new java.util.ArrayList<>();
+            labels.add("Create group");actions.add(()->edit(false));
+            for(String label:profile.groups())if(!selected.group().equals(label)){
+                labels.add("Move tab to "+isolatedName(label));
+                actions.add(()->{if(profile.groupCurrent(label,false))changed();});
+            }
+            if(!selected.group().isEmpty()){
+                labels.add("Rename group");actions.add(()->edit(true));
+                labels.add("Remove tab from group");actions.add(()->{profile.leaveGroup();changed();});
+                labels.add("Ungroup all in "+isolatedName(selected.group()));
+                actions.add(()->{
+                    open(dialog().setTitle("Ungroup these tabs?").setMessage("All tabs stay open.")
+                        .setPositiveButton("Ungroup",(d,i)->{if(take(d)&&profile.changeGroup("",true))changed();})
+                        .setNegativeButton("Cancel",null));
+                });
+            }
+            open(dialog().setTitle("Group current tab").setItems(labels.toArray(new String[0]),(d,i)->{
+                if(i>=0&&i<actions.size()&&take(d))actions.get(i).run();
+            }).setNegativeButton("Back",(d,i)->{if(take(d))list();}));
+        }
+        void edit(boolean rename){
+            EditText name=new EditText(MainActivity.this);
+            name.setHint("Group name");name.setSingleLine(true);name.setSaveEnabled(false);
+            name.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+            name.setImeOptions(EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING|EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+            name.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(81)});
+            name.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+            if(rename){name.setText(selected.group());name.selectAll();}
+            android.app.AlertDialog d=open(dialog().setTitle(rename?"Rename group":"Create group")
+                .setMessage(privateMode()?"Private groups stay in memory.":remember?"Names are saved with encrypted tabs.":"Names stay in memory unless you enable encrypted tabs.")
+                .setView(name).setPositiveButton("Save",null).setNegativeButton("Cancel",null));
+            d.setOnDismissListener(x->{name.getText().clear();if(tabDialog==d)tabDialog=null;});
+            d.getButton(-1).setOnClickListener(v->{
+                if(tabDialog!=d||!d.isShowing()||!current())return;
+                String label=name.getText().toString();
+                if(!(rename?profile.changeGroup(label,false):profile.groupCurrent(label,true))){
+                    name.setError("Use a unique name of 1–32 characters without outer spaces.");return;
+                }
+                dismissTabs();changed();
+            });
+            name.requestFocus();
+        }
+    }
     private void chooseTab(){
-        String[] rows=new String[browser.size()];for(int i=0;i<rows.length;i++)rows[i]=(i==browser.activeIndex()?"✓ ":"")+String.valueOf(i+1)+" · "+(browser.tab(i).current().noStore?"Not saved":entryTitle(browser.tab(i).current()));
-        dialog().setTitle((privateMode()?"Private tabs ":"Tabs ")+browser.size()+"/"+BrowserState.MAX_TABS).setItems(rows,(dialog,which)->switchTab(which))
-          .setPositiveButton("New tab",(dialog,which)->{saveScroll();if(browser.newTab()){cancelFetch();activate();}else{status.setText("Six-tab limit. Close a tab first.");}})
-          .setNeutralButton("Close current",(dialog,which)->{saveScroll();cancelFetch();browser.closeActive();activate();})
-          .setNegativeButton("Cancel",null).show();
+        if(!new TabChoice().current()){
+            if(restoring)status.setText("Wait for tab restore.");
+            return;
+        }
+        // Retire a pending hit even if its result arrives after the picker closes.
+        tapToken++;buttonListener=null;pendingSubmit=null;
+        new TabChoice().list();
     }
     private void switchTab(int id){if(id==browser.activeIndex())return;saveScroll();cancelFetch();if(browser.select(id))activate();}
     private void showLinks(){
@@ -658,7 +763,7 @@ public final class MainActivity extends Activity {
         });
     }
     private boolean linkCurrent(int version,int token,int navigation){
-        return !pageCache.reserved()&&replacementFrame<0&&!closed&&!isFinishing()&&version==epoch&&token==tapToken&&navigation==liveRequest&&liveCancel==null;
+        return tabDialog==null&&!pageCache.reserved()&&replacementFrame<0&&!closed&&!isFinishing()&&version==epoch&&token==tapToken&&navigation==liveRequest&&liveCancel==null;
     }
     private void confirmLink(RouteGate.Approved link,int version,int token,int navigation){
         if(!linkCurrent(version,token,navigation))return;
@@ -715,7 +820,7 @@ public final class MainActivity extends Activity {
     }
     private void lookup(boolean form,int cx,int cy){lookup(form,cx,cy,false);}
     private void lookup(boolean form,int cx,int cy,boolean image){
-        if(pageCache.reserved()||replacementFrame>=0||closed||isLocal()||liveHtml==null||liveCancel!=null||remote==null||remote!=lastRenderer||
+        if(tabDialog!=null||pageCache.reserved()||replacementFrame>=0||closed||isLocal()||liveHtml==null||liveCancel!=null||remote==null||remote!=lastRenderer||
            frame==null||frame.epoch!=epoch||waiting||decodeOutstanding||desired!=visibleY||visibleY!=frame.start){
             if(form||image)status.setText("Wait for the page to finish rendering.");
             return;
@@ -1289,7 +1394,7 @@ public final class MainActivity extends Activity {
         if(y>=0&&plan!=null){jumpTo(y);return;}
         if(browser.move(d))activate();
     }
-    private void activate(){endSite();directDocument=null;downloads.clear();page=browser.active().current().route;desired=browser.active().current().scroll;liveHtml=browser.active().current().html;liveUrl=browser.active().current().url;newDocument();}
+    private void activate(){dismissTabs();endSite();directDocument=null;downloads.clear();page=browser.active().current().route;desired=browser.active().current().scroll;liveHtml=browser.active().current().html;liveUrl=browser.active().current().url;newDocument();}
     private void newDocument(){stopGestureMetrics();epoch++;pageHeight=0;scrollDirection=1;plan=ViewportPlan.choose(viewport.getWidth(),viewport.getHeight(),getResources().getDisplayMetrics().density);clearFrame();updateChrome();persist();status.setText("Blood native · rendering "+title()+"…");requestIfNeeded(true,0);}
     private void reload(){if(liveCancel!=null){cancelFetch();updateChrome();status.setText("Stopped.");return;}if(page==BrowserState.LIVE){try{loadNetwork(RouteGate.approveUrl(liveUrl),browser.active().current().noStore,true);}catch(java.io.IOException e){status.setText("Enter an HTTPS URL and press Go.");}return;}cancelFetch();newDocument();if(remote==null){if(bound){unbindService(connection);bound=false;}connect();}}
     private void refreshSuggestions(){
@@ -1451,7 +1556,7 @@ public final class MainActivity extends Activity {
     }
     private void handleBack(){if(liveCancel!=null)reload();else if(inPage.can(-1)||browser.active().canBack())move(-1);else if(privateMode())togglePrivate();else finish();}
     @Override public void onBackPressed(){handleBack();}
-    @Override protected void onDestroy(){closed=true;revokeCache(false);pageCache.shutdown();downloads.clear();closeSearch();discardExternal();pendingSource=null;if(exporting!=null)exporting.set(true);exportIo.shutdownNow();if(unregisterBack!=null)unregisterBack.run();cancelRenderTick();stopMetrics();cancelFetch();fetcher.shutdownNow();decoder.shutdown();ui.removeCallbacks(watchdog);if(bound){unbindService(connection);bound=false;}for(int i=0;i<cacheCount;i++){cache[i].map.recycle();cache[i]=null;}cacheCount=0;frame=null;super.onDestroy();}
+    @Override protected void onDestroy(){closed=true;dismissTabs();revokeCache(false);pageCache.shutdown();downloads.clear();closeSearch();discardExternal();pendingSource=null;if(exporting!=null)exporting.set(true);exportIo.shutdownNow();if(unregisterBack!=null)unregisterBack.run();cancelRenderTick();stopMetrics();cancelFetch();fetcher.shutdownNow();decoder.shutdown();ui.removeCallbacks(watchdog);if(bound){unbindService(connection);bound=false;}for(int i=0;i<cacheCount;i++){cache[i].map.recycle();cache[i]=null;}cacheCount=0;frame=null;super.onDestroy();}
     private final class Viewport extends View{
         private float last,carry;private boolean singleTouch;private final Paint paint=new Paint(Paint.FILTER_BITMAP_FLAG);private final Rect source=new Rect(),target=new Rect();
         private final OverScroller fling=new OverScroller(MainActivity.this);

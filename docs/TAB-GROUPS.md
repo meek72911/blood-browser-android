@@ -1,0 +1,11 @@
+# Named tab groups
+
+**Tabs → Manage tab groups** works on the current tab in the current profile. Create a group or move a tab to another named group. Rename updates all members. Removing a tab leaves it open. Ungrouping after confirmation keeps all members open. Closing the last member removes its group. New tabs start outside any group. The list shows groups in order of their first open tab followed by ungrouped tabs. Existing tab numbers and keyboard selection stay stable. The six-tab limit remains.
+
+Group names support up to 32 Unicode code points after NFC normalization and are case-sensitive. The editor rejects duplicate normalized names, blank input, surrounding spaces and unsafe control characters. Avoid sensitive names. The keyboard can observe what you type. Group dialogs request screen protection and disable saved editor text, autofill and personalized keyboard learning. Test these protections on actual Android hardware.
+
+Local route-only preferences and saved Activity data never contain group labels. Without opt-in encrypted web tabs, names remain in memory and can be lost on restart or recreation. Private names disappear on leaving the private profile. Normal encrypted session payloads still use BBS1 for ungrouped tabs. BBS2 records the same data followed by one modified-UTF label per open tab. The decoder checks label size, canonical spelling and consistency. Encrypted envelopes use the existing platform Keystore adapter. This version reads earlier payloads. Older versions cannot read grouped BBS2 payloads. Keep a separate disposable profile during testing.
+
+## Reproduction
+
+Run bash build.sh for the host checks including TabGroupTest and the Android package build. On a test profile use a mix of grouped and ungrouped tabs, rename one group, switch and close tabs by displayed position, then dissolve the group. Verify all remaining tabs and scroll positions. Test a Hindi name, normalization-equivalent duplicate names, long input and a stale save after switching profiles. Enable encrypted web tabs with synthetic test data, restart and restore, then forget the saved session. Check that opening a private group never alters the saved normal profile. Native device restoration, Android Keystore behavior and accessibility remain unverified. Group close and undo are pending.
