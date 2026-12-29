@@ -16,6 +16,7 @@ extern service SealedTransport {
 // status of Session operations preserved. reply copies slices synchronously, never retains them.
 // op9 IMAGE_REF uses zero arguments. Return 1..2048 untrusted UTF8 DOM src bytes and four zeros.
 // op10 INSERT_IMAGE takes a 1..12288 byte PNG after discovery. Status only, no output.
+// op11 UPDATE_TEXT fields 4,5 are ID and class byte lengths. Payload is ID, class, text.
 // One owner thread enters this export once; no global state or cross-thread mutation.
 // Each PAINT lends the checked bitmap pixels to reply only until it returns.
 // Control replies use their own bounded bytes. The host enforces deadlines.
@@ -100,6 +101,9 @@ pub fn session_loop(ctx:std.ffi.Ptr<u8>) -> i32 needs {SealedTransport} {
         } else if op==10 {
             if len==0 || len>12288 || w!=0 || h!=0 || q!=0 || y!=0 {rc=-1}
             else {rc=s.insert_image(gen,html[0..len])}
+        } else if op==11 {
+            if len==0 || len>2176 || q!=0 || y!=0 {rc=-1}
+            else {rc=s.update_text(gen,w,h,html[0..len])}
         } else if op==5 {
             if len!=0 || w!=0 || h!=0 || q!=0 || y!=0 {return -21}
             if SealedTransport.reply(ctx,gen,seq,0,[],[])!=0 {return -22}

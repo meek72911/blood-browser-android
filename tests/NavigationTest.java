@@ -63,6 +63,13 @@ public class NavigationTest {
         System.out.println("PASS "+checks+" adapted WPT URL cases (included in total)");
     }
     public static void main(String[] args)throws Exception{
+        String top="https://example.org/read";
+        byte[] download=bytes("<a download='spoof.exe' href='/test.bin'>Open</a><a href='/no' hidden download>Hidden</a>");
+        expect(NetworkDocument.links(top,download).isEmpty());
+        java.util.List<NetworkDocument.Link> files=NetworkDocument.downloads(top,download);
+        expect(files.size()==1&&files.get(0).route.url.toASCIIString().equals("https://example.org/test.bin"));
+        expect(!files.get(0).title.contains("spoof")&&!files.get(0).title.contains("Open"));
+        expect(NetworkDocument.downloads(top,bytes("<a download href='/x?y'>Query</a><a href='https://other.org/x'>Other</a>")).isEmpty());
         wpt();
         String base="https://example.com/docs/page?q=x";
         RouteGate.Approved approval=RouteGate.approveUrl(base);

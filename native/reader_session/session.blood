@@ -15,6 +15,8 @@ priv struct Page {
     images:paint.Images
     cache:paint.Cache
     resource_blocked:bool
+    update_blocked:bool
+    updates:u32 = 0
     selected_image:base.NodeId = base.NO_NODE
 }
 priv enum Prepared { Ready(Page), ParserCut, LayoutInvalid }
@@ -39,6 +41,15 @@ priv fn valid_dims(w:u32,h:u32,q:u32) -> bool {
     let pxh=(h*q+3)/4
     pxw.to_u64()*pxh.to_u64()<=4194304
 }
+priv fn page_styles(mut doc:dom.Document,w:f32,h:f32) -> css.Styles {
+    let engine=css.Engine.new(css.Media {width:w,height:h})
+    let sheets:Vec<css.Sheet>=[]
+    for node in doc.nodes {
+        if node.name==base.atom.STYLE && node.first.is_some() {sheets.push(css.parse_sheet(doc.at(node.first).text,""))}
+    }
+    engine.set_sheets(move sheets)
+    engine.style_all(mut doc)
+}
 priv fn prepare(input:[u8],w:f32,h:f32) -> Prepared {
     let doc=dom.Document.new()
     let parser=html.Parser.new(html.Options {charset:"utf-8",scripting:false,shadow_roots:false,max_nodes:2048})
@@ -47,20 +58,15 @@ priv fn prepare(input:[u8],w:f32,h:f32) -> Prepared {
     while !(parser.run(mut doc) is .Done) {}
     if parser.is_cut() {return .ParserCut}
     let resource_blocked=parser.ambiguous_images()
+    let update_blocked=parser.ambiguous_updates()
     let db=fonts.FontDb.new()
-    let engine=css.Engine.new(css.Media {width:w,height:h})
-    let sheets:Vec<css.Sheet>=[]
-    for node in doc.nodes {
-        if node.name==base.atom.STYLE && node.first.is_some() {sheets.push(css.parse_sheet(doc.at(node.first).text,""))}
-    }
-    engine.set_sheets(move sheets)
-    let styles=engine.style_all(mut doc)
+    let styles=page_styles(mut doc,w,h)
     let images=paint.Images.new()
     let sizes:Map<u32,layout.Replaced>=Map.new()
     attach_inline(doc,mut images,mut sizes)
     let tree=layout.run(doc,styles,mut db,sizes,layout.Options {viewport:base.Size {w,h},max_boxes:2048})
     if tree.cut || !tree.page.h.is_finite() || tree.page.h<0.0 || tree.page.h>16384.0 {return .LayoutInvalid}
-    .Ready(Page {doc:move doc,styles:move styles,tree:move tree,db:move db,images:move images,cache:paint.Cache.new(),resource_blocked})
+    .Ready(Page {doc:move doc,styles:move styles,tree:move tree,db:move db,images:move images,cache:paint.Cache.new(),resource_blocked,update_blocked})
 }
 priv fn draw(mut p:Page,w:u32,h:u32,q:u32,y:u32,retained:bool) -> raster.Bitmap {
     p.tree.repin(base.Point {x:0.0,y:y.to_f32()})

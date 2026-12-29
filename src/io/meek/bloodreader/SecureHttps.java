@@ -13,7 +13,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.security.GeneralSecurityException;
 import javax.net.ssl.*;
 
-/** Narrow user-initiated HTTPS GET adapter. Documents and opt-in PNG. No cookies, credentials, proxy or JS. */
+/** Narrow user-initiated HTTPS GET adapter. Documents, opt-in PNG and explicit downloads. No cookies, credentials, proxy or JS. */
 public final class SecureHttps {
     public static final int MAX_BODY=64*1024, MAX_HEADER=32768, MAX_URL=4096, MAX_REDIRECTS=3;
     static final int MAX_LINE=4096, MAX_HEADERS=128, TIMEOUT_MS=15000;
@@ -443,8 +443,13 @@ public final class SecureHttps {
         return wire.getBytes(StandardCharsets.US_ASCII);
     }
     private static <T> T exchange(SSLContext context,URI target,Cancellation cancel,boolean png,Reader<T> reader)throws IOException{
+        return exchange(context,target,cancel,request(target,png),reader);
+    }
+    static DownloadTransfer.Receipt download(DownloadTransfer.Attempt a)throws IOException{
+        return transfer(a.cancel,context->exchange(context,a.target,a.cancel,a.request(),a::receive));
+    }
+    private static <T> T exchange(SSLContext context,URI target,Cancellation cancel,byte[] bytes,Reader<T> reader)throws IOException{
         cancel.check();
-        byte[] bytes=request(target,png);
         String host=target.getHost().toLowerCase(Locale.ROOT);
         Socket raw=connect(resolve(host,cancel),cancel);
         try{
@@ -615,11 +620,12 @@ public final class SecureHttps {
             probe.finish(noStore,cl!=null||te!=null,wallMillis.getAsLong());
         return new Response(null,contentType,text,noStore,hasCsp,policy);
     }
-    private static final class Headers {
+    static final class Headers {
         final int code;
         final Map<String,String> fields=new HashMap<>();
         boolean noStore,hasCsp,unsafeImage;
-        Headers(Framing f,CacheProbe probe)throws IOException{
+        Headers(Framing f,CacheProbe probe)throws IOException{this(f,probe,false);}
+        Headers(Framing f,CacheProbe probe,boolean download)throws IOException{
             String status=f.line();
             if(!status.matches("HTTP/1\\.[01] [0-9]{3}(?: [ -~]*)?"))throw bad("status line");
             code=Integer.parseInt(status.substring(9,12));
@@ -630,6 +636,18 @@ public final class SecureHttps {
                 String name=line.substring(0,colon).toLowerCase(Locale.ROOT);
                 if(!name.matches("[!#$%&'*+.^_`|~0-9a-z-]+"))throw bad("header name");
                 String value=line.substring(colon+1).trim();
+                if(download){
+                    if(name.equals("etag")||name.equals("content-range")){
+                        if(fields.put(name,value)!=null)throw bad("duplicate download validator");
+                    }
+                    if(name.equals("trailer")||name.equals("set-cookie")||name.equals("set-cookie2")||
+                       name.equals("www-authenticate")||name.equals("proxy-authenticate")||
+                       name.equals("content-location")||name.equals("authentication-info")||
+                       name.equals("proxy-authentication-info")||name.equals("cookie")||
+                       name.equals("authorization")||name.equals("proxy-authorization")||
+                       (name.equals("cache-control")&&value.toLowerCase(Locale.ROOT).contains("private")))
+                        throw bad("unsupported download metadata");
+                }
                 if(probe!=null)probe.header(name,value);
                 if(name.equals("content-security-policy")||name.equals("content-security-policy-report-only"))hasCsp=true;
                 if(name.equals("content-range")||name.equals("trailer")||name.equals("content-disposition"))unsafeImage=true;

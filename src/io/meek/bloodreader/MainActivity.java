@@ -30,7 +30,8 @@ public final class MainActivity extends Activity {
     private boolean bound,waiting,closed,decodeOutstanding;
     private int tapToken,hitToken,hitRequest,hitNavigation;
     private boolean requestedForm,requestedImage,protectRequest,loadingImage;
-    private int imageFrame=-1;
+    private int replacementFrame=-1,layoutFrame=-1;
+    private DownloadPanel downloads;
     private android.app.AlertDialog searchDialog;
     private void closeSearch(){
         android.app.AlertDialog d=searchDialog;
@@ -89,7 +90,8 @@ public final class MainActivity extends Activity {
                             waiting=false;ui.removeCallbacks(watchdog);
                             if(result==null){status.setText(failure);return;}
                             // Drop old bitmap tiles only when the replacement viewport is ready.
-                            if(gen==imageFrame)while(cacheCount>0)removeTile(cacheCount-1);
+                            if(gen==replacementFrame)while(cacheCount>0)removeTile(cacheCount-1);
+                            if(gen==layoutFrame){inPage.clear();updateNavigation();}
                             pageHeight=ph;desired=p.clampScroll(ph,desired);
                             insertFrame(new Frame(result,p,start,ph,e));updateVisible();workerMs=work;totalMs=SystemClock.elapsedRealtime()-sentAt;decodeMs=decodeTime;renderCount++;
                             viewport.invalidate();showStatus();
@@ -131,7 +133,7 @@ public final class MainActivity extends Activity {
     };
     private int dp(float v){return (int)(v*getResources().getDisplayMetrics().density+0.5f);}
     @Override public void onCreate(Bundle state){
-        super.onCreate(state);getWindow().setStatusBarColor(ink);getWindow().setNavigationBarColor(ink);
+        super.onCreate(state);downloads=new DownloadPanel(this);getWindow().setStatusBarColor(ink);getWindow().setNavigationBarColor(ink);
         LinearLayout root=new LinearLayout(this);root.setOrientation(LinearLayout.VERTICAL);root.setBackgroundColor(paper);
         if(Build.VERSION.SDK_INT>=30)root.setOnApplyWindowInsetsListener((v,i)->{android.graphics.Insets s=i.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.ime()|WindowInsets.Type.displayCutout());v.setPadding(s.left,s.top,s.right,s.bottom);return i;});
         setContentView(root);
@@ -305,7 +307,7 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onSaveInstanceState(Bundle b){persist();b.putString(SESSION,(privateMode()?normal:browser).encode());super.onSaveInstanceState(b);}
     @Override protected void onPause(){resumed=false;tapToken++;closeSearch();if(loadingImage){cancelFetch();updateChrome();}super.onPause();}
-    @Override protected void onStop(){discardExternal();stopGestureMetrics();cancelRenderTick();if(liveCancel!=null){cancelFetch();updateChrome();status.setText("Request canceled while app backgrounded.");}persist();super.onStop();}
+    @Override protected void onStop(){downloads.onStop();discardExternal();stopGestureMetrics();cancelRenderTick();if(liveCancel!=null){cancelFetch();updateChrome();status.setText("Request canceled while app backgrounded.");}persist();super.onStop();}
     private android.graphics.drawable.GradientDrawable surface(int color,int line,int radius){
         android.graphics.drawable.GradientDrawable bg=new android.graphics.drawable.GradientDrawable();
         bg.setColor(color);bg.setCornerRadius(dp(radius));bg.setStroke(dp(1),line);return bg;
@@ -731,6 +733,7 @@ public final class MainActivity extends Activity {
     }
     @Override protected void onActivityResult(int request,int result,Intent data){
         super.onActivityResult(request,result,data);
+        if(downloads.result(request,result,data))return;
         if(request==IMPORT_MARKS){importResult(result,data);return;}
         if(request!=CREATE_SOURCE)return;
         final DocumentExport.Snapshot source=pendingSource;pendingSource=null;
@@ -781,6 +784,20 @@ public final class MainActivity extends Activity {
         rows.add(privateMode()?"Close private tabs":"Open private tabs");actions.add(this::togglePrivate);
         rows.add("Reading view and find");actions.add(this::showReader);
         if(!isLocal()&&liveHtml!=null){
+            if(!privateMode()&&!entry.noStore&&(entry.imageEligible||downloads.active())){
+                rows.add("Downloads");
+                actions.add(()->{
+                    final int nav=liveRequest,token=tapToken;
+                    final byte[] html=liveHtml;
+                    if(menuEpoch!=epoch||entry!=browser.active().current()||privateMode()||entry.noStore||
+                            !entry.imageEligible||html!=entry.html||!formCurrent(menuEpoch,token,nav))return;
+                    downloads.show(liveUrl,html,false,
+                        uri->TrackerBlocker.blocks(filterState(),uri),
+                        ()->!closed&&!isFinishing()&&menuEpoch==epoch&&nav==liveRequest&&!privateMode()&&
+                            entry==browser.active().current()&&!entry.noStore&&entry.imageEligible&&
+                            html==liveHtml&&html==entry.html);
+                });
+            }
             rows.add("Search form on this page");actions.add(()->lookup(true,-1,-1));
             if(imagePage()) {rows.add("Load page image");actions.add(()->lookup(false,-1,-1,true));}
         }
@@ -878,7 +895,7 @@ public final class MainActivity extends Activity {
         if(y>=0&&plan!=null){jumpTo(y);return;}
         if(browser.move(d))activate();
     }
-    private void activate(){page=browser.active().current().route;desired=browser.active().current().scroll;liveHtml=browser.active().current().html;liveUrl=browser.active().current().url;newDocument();}
+    private void activate(){downloads.clear();page=browser.active().current().route;desired=browser.active().current().scroll;liveHtml=browser.active().current().html;liveUrl=browser.active().current().url;newDocument();}
     private void newDocument(){stopGestureMetrics();epoch++;pageHeight=0;scrollDirection=1;plan=ViewportPlan.choose(viewport.getWidth(),viewport.getHeight(),getResources().getDisplayMetrics().density);clearFrame();updateChrome();persist();status.setText("Blood native · rendering "+title()+"…");requestIfNeeded(true,0);}
     private void reload(){if(liveCancel!=null){cancelFetch();updateChrome();status.setText("Stopped.");return;}if(page==BrowserState.LIVE){try{loadNetwork(RouteGate.approveUrl(liveUrl));}catch(java.io.IOException e){status.setText("Enter an HTTPS URL and press Go.");}return;}cancelFetch();newDocument();if(remote==null){if(bound){unbindService(connection);bound=false;}connect();}}
     private void refreshSuggestions(){
@@ -950,8 +967,25 @@ public final class MainActivity extends Activity {
     private int nextStart(int direction){return coverage.request(desired,direction,canStitch());}
     private void requestIfNeeded(boolean force,int direction){requestIfNeeded(force,direction,null);}
     private void requestIfNeeded(boolean force,int direction,byte[] png){
+        requestViewport(direction,png,0,0);
+    }
+    // Internal adapter seam for a document-bound runtime. No JS engine or external message entry here.
+    private boolean applyText(int version,Messenger owner,byte[] source,String id,String token,String text){
+        if(version!=epoch||owner==null||remote!=owner||lastRenderer!=owner||isLocal()||source==null||
+           source!=liveHtml||!resumed||isFinishing()||closed||liveCancel!=null||waiting||decodeOutstanding||
+           frame==null||frame.epoch!=epoch||desired!=visibleY||frame.start!=visibleY||plan==null||
+           id==null||token==null||text==null||!id.matches("[A-Za-z0-9_-]{1,64}")||
+           !token.matches("[A-Za-z0-9_-]{0,64}")||text.length()>2048)return false;
+        byte[] bytes=(id+token+text).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        if(bytes.length>id.length()+token.length()+2048||
+                !(id+token+text).equals(new String(bytes,java.nio.charset.StandardCharsets.UTF_8)))return false;
+        tapToken++;closeSearch();
+        requestViewport(scrollDirection,bytes,id.length(),token.length());
+        return waiting;
+    }
+    private void requestViewport(int direction,byte[] payload,int idLength,int classLength){
         if(closed||remote==null||plan==null||decodeOutstanding)return;
-        int start=png==null?nextStart(direction):visibleY;
+        int start=payload==null?nextStart(direction):visibleY;
         if(start<0)return;
         if(waiting){if(pendingEpoch!=epoch||pendingStart!=start)coalesced++;return;}
         int req=++serial;pending=req;pendingEpoch=epoch;pendingPlan=plan;pendingStart=start;waiting=true;sentAt=SystemClock.elapsedRealtime();
@@ -959,8 +993,16 @@ public final class MainActivity extends Activity {
         boolean open=frame==null||lastRenderer!=remote;
         b.putBoolean(RenderService.OPEN,open);b.putInt(RenderService.DOC,epoch);
         if(open&&!isLocal()){if(liveHtml==null){waiting=false;status.setText("Page body no longer cached. Press Go or Reload to fetch it.");return;}b.putByteArray(RenderService.HTML,liveHtml);}
-        if(png!=null){imageFrame=req;b.putByteArray(RenderService.HTML,png);}
-        Message msg=Message.obtain(null,png==null?RenderService.RENDER:RenderService.IMAGE_SET);msg.setData(b);msg.replyTo=receiver;
+        int command=RenderService.RENDER;
+        if(payload!=null){
+            replacementFrame=req;b.putByteArray(RenderService.HTML,payload);
+            command=RenderService.IMAGE_SET;
+            if(idLength>0){
+                command=RenderService.TEXT_UPDATE;layoutFrame=req;
+                b.putInt(RenderService.ID_LENGTH,idLength);b.putInt(RenderService.CLASS_LENGTH,classLength);
+            }
+        }
+        Message msg=Message.obtain(null,command);msg.setData(b);msg.replyTo=receiver;
         try{remote.send(msg);lastRenderer=remote;ui.removeCallbacks(watchdog);ui.postDelayed(watchdog,15000);}catch(RemoteException ex){waiting=false;remote=null;status.setText("Renderer disconnected. Reload.");}
     }
     private void showStatus(){
@@ -1007,7 +1049,7 @@ public final class MainActivity extends Activity {
     }
     private void handleBack(){if(liveCancel!=null)reload();else if(inPage.can(-1)||browser.active().canBack())move(-1);else if(privateMode())togglePrivate();else finish();}
     @Override public void onBackPressed(){handleBack();}
-    @Override protected void onDestroy(){closed=true;closeSearch();discardExternal();pendingSource=null;if(exporting!=null)exporting.set(true);exportIo.shutdownNow();if(unregisterBack!=null)unregisterBack.run();cancelRenderTick();stopMetrics();cancelFetch();fetcher.shutdownNow();decoder.shutdown();ui.removeCallbacks(watchdog);if(bound){unbindService(connection);bound=false;}for(int i=0;i<cacheCount;i++){cache[i].map.recycle();cache[i]=null;}cacheCount=0;frame=null;super.onDestroy();}
+    @Override protected void onDestroy(){closed=true;downloads.clear();closeSearch();discardExternal();pendingSource=null;if(exporting!=null)exporting.set(true);exportIo.shutdownNow();if(unregisterBack!=null)unregisterBack.run();cancelRenderTick();stopMetrics();cancelFetch();fetcher.shutdownNow();decoder.shutdown();ui.removeCallbacks(watchdog);if(bound){unbindService(connection);bound=false;}for(int i=0;i<cacheCount;i++){cache[i].map.recycle();cache[i]=null;}cacheCount=0;frame=null;super.onDestroy();}
     private final class Viewport extends View{
         private float last,carry;private boolean singleTouch;private final Paint paint=new Paint(Paint.FILTER_BITMAP_FLAG);private final Rect source=new Rect(),target=new Rect();
         private final OverScroller fling=new OverScroller(MainActivity.this);

@@ -8,7 +8,8 @@ import java.util.concurrent.*;
 
 /** One isolated process, one Blood session, one accepted viewport at a time. */
 public final class RenderService extends Service {
-    static final int RENDER=1, FRAME=2, DISCARD=3, HIT=4, HIT_RESULT=5, SEARCH_FORM=6, IMAGE_REF=7, IMAGE_SET=8;
+    static final int RENDER=1, FRAME=2, DISCARD=3, HIT=4, HIT_RESULT=5, SEARCH_FORM=6, IMAGE_REF=7, IMAGE_SET=8, TEXT_UPDATE=9;
+    static final String ID_LENGTH="id-length",CLASS_LENGTH="class-length";
     static final String ACTION_BYTES="action-length",NAME_BYTES="name-length";
     static final String TAP_X="tap-x",TAP_Y="tap-y",HREF="href",ANCHOR_Y="anchor-y";
     static final String GEN="gen",PAGE="page",W="w",H="h",Y="y",MEM="mem",HEIGHT="height",ERR="error",HTML="html",PXW="pxw",PXH="pxh",WORK_MS="work_ms",SCALE="scale",DOC="doc",OPEN="open";
@@ -22,7 +23,8 @@ public final class RenderService extends Service {
     private static final class Request {
         final Messenger to;
         final int gen,doc,page,w,h,q,y,pw,ph;
-        final boolean open,hit,form,image,imageSet;
+        final boolean open,hit,form,image,imageSet,textUpdate;
+        final int idLen,classLen;
         int actionBytes=-1,nameBytes=-1;
         final int tapX,tapY;
         int paintedY=-1,anchorY=-1,lastAccepted;
@@ -30,6 +32,8 @@ public final class RenderService extends Service {
         ScheduledFuture<?> deadline;
         Request(Messenger target,Bundle b) {this(target,b,RENDER);}
         Request(Messenger target,Bundle b,int command) {
+            textUpdate=command==TEXT_UPDATE;
+            idLen=b.getInt(ID_LENGTH,-1);classLen=b.getInt(CLASS_LENGTH,-1);
             image=command==IMAGE_REF;imageSet=command==IMAGE_SET;
             form=command==SEARCH_FORM;hit=image||form||command==HIT;tapX=b.getInt(TAP_X,-1);tapY=b.getInt(TAP_Y,-1);
             to=target;gen=b.getInt(GEN);doc=b.getInt(DOC);page=b.getInt(PAGE,-1);
@@ -40,6 +44,10 @@ public final class RenderService extends Service {
         boolean valid(){
             if(doc<=0||gen<=0||page<0||page>Pages.URLS.length||w<1||w>1080||h<1||h>1920||
                     q<4||q>16||y<0||y>16384||(long)pw*ph>ViewportPlan.MAX_PIXELS)return false;
+            if(textUpdate)return !open&&page==Pages.URLS.length&&tapX==-1&&tapY==-1&&html!=null&&
+                idLen>=1&&idLen<=64&&classLen>=0&&classLen<=64&&html.length>=idLen+classLen&&
+                html.length<=idLen+classLen+2048;
+            if(idLen!=-1||classLen!=-1)return false;
             if(imageSet)return !open&&page==Pages.URLS.length&&html!=null&&html.length>0&&html.length<=12288&&tapX==-1&&tapY==-1;
             if(form||image)return !open&&page==Pages.URLS.length&&html==null&&tapX==-1&&tapY==-1;
             if(hit)return !open&&page==Pages.URLS.length&&html==null&&tapX>=0&&tapY>=0&&tapX<w&&tapY<h;
@@ -79,7 +87,7 @@ public final class RenderService extends Service {
                 if(!requests.contains(RESET)&&!requests.offer(RESET))terminate();
                 return;
             }
-            if((m.what!=RENDER&&m.what!=HIT&&m.what!=SEARCH_FORM&&m.what!=IMAGE_REF&&m.what!=IMAGE_SET)||m.replyTo==null||stopping)return;
+            if((m.what!=RENDER&&m.what!=HIT&&m.what!=SEARCH_FORM&&m.what!=IMAGE_REF&&m.what!=IMAGE_SET&&m.what!=TEXT_UPDATE)||m.replyTo==null||stopping)return;
             Request r=new Request(m.replyTo,m.getData(),m.what);
             if(!r.valid()){r.reply("Invalid viewport",null,null,0);return;}
             if(busy){r.reply("Renderer busy",null,null,0);return;}
@@ -120,14 +128,19 @@ public final class RenderService extends Service {
                     return EMPTY;
                 }
                 if(opening){active=null;generation++;}
-                else if(!current.matches(active))throw new IllegalStateException("Stale page");
+                else if(!current.matches(active)){
+                    if(!current.imageSet&&!current.textUpdate)throw new IllegalStateException("Stale page");
+                    Request stale=current;current=null;stale.deadline.cancel(false);busy=false;
+                    stale.reply("Stale document.",null,null,0);continue;
+                }
             }
-            if(current.imageSet&&current.html!=null){
+            if((current.imageSet||current.textUpdate)&&current.html!=null){
                 installing=true;
-                byte[] png=current.html;current.html=null;
-                fields[0]=1;fields[1]=10;fields[2]=generation;fields[3]=++sequence;
-                fields[8]=png.length;
-                return png;
+                byte[] data=current.html;current.html=null;
+                fields[0]=1;fields[1]=current.textUpdate?11:10;fields[2]=generation;fields[3]=++sequence;
+                if(current.textUpdate){fields[4]=current.idLen;fields[5]=current.classLen;}
+                fields[8]=data.length;
+                return data;
             }
             if(fragment!=null){
                 fields[0]=1;fields[1]=7;fields[2]=generation;fields[3]=++sequence;
@@ -210,12 +223,12 @@ public final class RenderService extends Service {
             }
             if(installing){
                 installing=false;
-                if(rc>0||rc< -2||mem!=null)throw new IllegalStateException("Invalid image response");
+                if(rc>0||(rc< -2&&!(current.textUpdate&&rc== -4))||mem!=null)throw new IllegalStateException("Invalid update response");
                 if(rc==0)return; // PAINT the same retained document on the next iteration.
                 active.lastAccepted=current.gen;
                 Request rejected=current;current=null;
                 rejected.deadline.cancel(false);busy=false;
-                rejected.reply("Image unsupported. Page retained.",null,null,0);
+                rejected.reply(rejected.textUpdate?"Update rejected. Page retained.":"Image unsupported. Page retained.",null,null,0);
                 return;
             }
             if(opening&&rc==0){opening=false;return;}

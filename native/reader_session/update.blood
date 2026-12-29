@@ -1,0 +1,130 @@
+namespace reader_session
+
+// Typed host input only. The renderer does not interpret text as HTML or script.
+priv fn update_token(token:[u8]) -> bool {
+    if token.len()==0 || token.len()>64 {return false}
+    for c in token {
+        if !((c>='A' && c<='Z') || (c>='a' && c<='z') || (c>='0' && c<='9') || c=='_' || c=='-') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn update_string(data:[u8]) -> str {
+    let bytes:Vec<u8>=Vec.with_capacity(data.len())
+    for c in data {
+        if (c<32 && c!=9 && c!=10 && c!=13) || c==127 {return ""}
+        bytes.push(c)
+    }
+    std.text.from_utf8(bytes) ?? ""
+}
+
+priv fn update_target(d:dom.Document,key:str) -> base.NodeId {
+    let .Some(id)=d.atoms.find(key) else {return base.NO_NODE}
+    let target=base.NO_NODE
+    let n=d.next_in(d.root,d.root)
+    while n.is_some() {
+        let node:view dom.Node=d.at(n)
+        if node.kind is .Element && node.id==id {
+            if target.is_some() || !(node.ns is .Html) ||
+               (node.name!=base.atom.DIV && node.name!=base.atom.SPAN && node.name!=base.atom.P) ||
+               node.kids>1 || (node.first.is_some() && !(d.at(node.first).kind is .Text)) {return base.NO_NODE}
+            target=n
+        }
+        n=d.next_in(n,d.root)
+    }
+    let at=target
+    while at.is_some() && at!=d.root {
+        let node:view dom.Node=d.at(at)
+        if !(node.ns is .Html) || node.name==base.atom.BUTTON || node.name==base.atom.A ||
+           node.name==base.atom.FORM || node.name==base.atom.LABEL || node.name==base.atom.NOSCRIPT ||
+           node.name==base.atom.TEMPLATE {return base.NO_NODE}
+        for attr in node.attrs {
+            let name=d.atoms.text(attr.name)
+            if name=="contenteditable" || name=="inert" || name=="is" || name.starts_with("on") {return base.NO_NODE}
+        }
+        if node.name==base.atom.BODY {return target}
+        at=node.parent
+    }
+    base.NO_NODE
+}
+
+priv fn has_token(d:dom.Document,n:base.NodeId,token:str) -> bool {
+    if d.atoms.find(token) is .Some(atom) {return d.at(n).classes.contains(atom)}
+    false
+}
+
+priv fn change_panel(mut p:Page,w:f32,h:f32,key:str,token:str,value:str) -> i32 {
+    if p.update_blocked || p.updates>=32 || p.selected_image.is_some() || !p.images.items.is_empty() {return -1}
+    let n=update_target(p.doc,key)
+    if n.is_none() {return -1}
+    let child=p.doc.at(n).first
+    if child.is_none() && !value.is_empty() && p.doc.nodes.len()>=2048 {return -1}
+    let prior=if child.is_some() {base.own(p.doc.at(child).text)} else {""}
+    let had=p.doc.has_attr(n,base.atom.CLASS)
+    let old=base.own(form_attr(p.doc,n,"class"))
+    let add=!token.is_empty() && !has_token(p.doc,n,token)
+    if add && old.len()+token.len()+1>512 {return -1}
+    // Budget even failed reflows. Detached text nodes and interned class names
+    // remain in the document arena until the retained document closes.
+    p.updates+=1
+    if add {
+        let classes=base.own(old)
+        if !classes.is_empty() {classes.push(" ")}
+        classes.push(token)
+        p.doc.set_attr(n,base.atom.CLASS,classes)
+    }
+    let created=base.NO_NODE
+    if child.is_some() {
+        if value.is_empty() {p.doc.remove(child)}
+        else {p.doc.set_text(child,value)}
+    } else if !value.is_empty() {
+        created=p.doc.create_text(value)
+        p.doc.append(n,created)
+    }
+    let styles=page_styles(mut p.doc,w,h)
+    let db=fonts.FontDb.new()
+    let tree=layout.run(p.doc,styles,mut db,Map.new(),layout.Options {viewport:base.Size {w,h},max_boxes:2048})
+    if tree.cut || !tree.page.h.is_finite() || tree.page.h<0.0 || tree.page.h>16384.0 {
+        // Keep the previous layout, styles, fonts and scene until validation succeeds.
+        if created.is_some() {p.doc.remove(created)}
+        if child.is_some() {
+            if value.is_empty() {p.doc.append(n,child)}
+            else {p.doc.set_text(child,prior)}
+        }
+        if add {
+            if had {p.doc.set_attr(n,base.atom.CLASS,old)}
+            else {p.doc.remove_attr(n,base.atom.CLASS,.None)}
+        }
+        return -4
+    }
+    p.tree=move tree
+    p.styles=move styles
+    p.db=move db
+    p.cache=paint.Cache.new()
+    0
+}
+
+pub fn Session.update_text(mut s:Session,generation:u64,id_len:u32,class_len:u32,data:[u8]) -> i32 {
+    if generation==0 || generation!=s.active {return -2}
+    if id_len==0 || id_len>64 || class_len>64 {return -1}
+    let a=id_len.to_u64()
+    let b=a+class_len.to_u64()
+    if b>data.len() || data.len()-b>2048 {return -1}
+    if !update_token(data[0..a]) || (a<b && !update_token(data[a..b])) {return -1}
+    let key=update_string(data[0..a])
+    let token=update_string(data[a..b])
+    let value=update_string(data[b..data.len()])
+    if value.len()!=data.len()-b {return -1}
+    let owned=std.mem.replace(mut s.page,Option<Page>.None)
+    match move owned {
+        .None => -2
+        .Some(p) => {
+            let rc=change_panel(mut p,s.width.to_f32(),s.height.to_f32(),key,token,value)
+            if rc==0 {s.page_h=std.num.max(s.height,p.tree.page.h.ceil().to_u32())}
+            s.page=.Some(move p)
+            rc
+        }
+    }
+}

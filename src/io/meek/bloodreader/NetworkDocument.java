@@ -56,7 +56,7 @@ final class NetworkDocument {
   }
   return -1;
  }
- private static String href(String html,int index,int end){
+ private static String href(String html,int index,int end,boolean download){
   String value=null;
   while(index<end){
    while(index<end&&space(html.charAt(index)))index++;
@@ -65,7 +65,7 @@ final class NetworkDocument {
    while(index<end&&!space(html.charAt(index))&&html.charAt(index)!='=')index++;
    if(start==index)return null;
    String attr=html.substring(start,index);
-   if("hidden".equalsIgnoreCase(attr)||"download".equalsIgnoreCase(attr))return null;
+   if("hidden".equalsIgnoreCase(attr)||(!download&&"download".equalsIgnoreCase(attr)))return null;
    while(index<end&&space(html.charAt(index)))index++;
    if(index==end||html.charAt(index)!='=')continue;
    index++;
@@ -103,10 +103,14 @@ final class NetworkDocument {
   if(href==null||!href.startsWith("#")||html==null||html.length>SecureHttps.MAX_BODY)return false;
   String doc=new String(html,StandardCharsets.UTF_8);
   if(doc.indexOf(0)>=0||doc.toLowerCase(Locale.ROOT).contains("<base"))return false;
-  return scan("",html,href,new ArrayList<Link>());
+  return scan("",html,href,new ArrayList<Link>(),false);
  }
- static List<Link> links(String base,byte[] html){List<Link> result=new ArrayList<>();scan(base,html,null,result);return result;}
- private static boolean scan(String base,byte[] html,String fragment,List<Link> result){
+ static List<Link> links(String base,byte[] html){List<Link> result=new ArrayList<>();scan(base,html,null,result,false);return result;}
+ // Deliberate download choices only. The download attribute conveys no filename or authority.
+ static List<Link> downloads(String base,byte[] html){
+  List<Link> result=new ArrayList<>();scan(base,html,null,result,true);return result;
+ }
+ private static boolean scan(String base,byte[] html,String fragment,List<Link> result,boolean download){
   if(base==null||html==null||html.length>SecureHttps.MAX_BODY)return false;
   String doc=new String(html,StandardCharsets.UTF_8);
   Set<String> seen=new HashSet<>();
@@ -138,7 +142,7 @@ final class NetworkDocument {
    }
    if("a".equals(name)){
     if(++candidates>MAX_CANDIDATES)break;
-    pending=href(doc,nameEnd,end);
+    pending=href(doc,nameEnd,end,download);
     title.setLength(0);
    }else if("/a".equals(name)&&pending!=null){
     if(fragment!=null){
@@ -146,8 +150,9 @@ final class NetworkDocument {
      pending=null;continue;
     }
     try{
-     RouteGate.Approved route=RouteGate.fromUserLink(base,pending);
-     if(seen.add(route.url.toASCIIString()))result.add(new Link(label(title,route.origin),route));
+     RouteGate.Approved route=download?ImageRequest.approve(base,pending.getBytes(StandardCharsets.UTF_8)):
+         RouteGate.fromUserLink(base,pending);
+     if(seen.add(route.url.toASCIIString()))result.add(new Link(download?route.origin:label(title,route.origin),route));
     }catch(IOException ignored){/* unsupported destination */}
     pending=null;
    }

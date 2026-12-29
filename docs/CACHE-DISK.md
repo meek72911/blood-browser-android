@@ -14,7 +14,7 @@ Staged only. No Activity or network hooks. Reuses CacheOwner for AES-GCM, anonym
 set -eo pipefail
 mkdir -p out/disk out/disk-api
 src=src/io/meek/bloodreader
-files=("$src"/{CacheOwner,CacheDisk,SecureHttps,ImageRequest,RouteGate,NetworkDocument}.java)
+files=("$src"/{CacheOwner,CacheDisk,SecureHttps,DownloadTransfer,ImageRequest,RouteGate,NetworkDocument}.java)
 java -jar "$ECJ" -proc:none -source 8 -target 8 -d out/disk \
     "${files[@]}" tests/{CacheOwnerTest,CacheDiskTest}.java
 java -Djava.io.tmpdir="$PWD/out" -cp out/disk io.meek.bloodreader.CacheDiskTest
