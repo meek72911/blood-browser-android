@@ -32,6 +32,7 @@ public final class MainActivity extends Activity {
     private boolean requestedForm,requestedImage,protectRequest,loadingImage;
     private int replacementFrame=-1,layoutFrame=-1;
     private DownloadPanel downloads;
+    private PageCache pageCache;
     private android.app.AlertDialog searchDialog;
     private void closeSearch(){
         android.app.AlertDialog d=searchDialog;
@@ -154,6 +155,9 @@ public final class MainActivity extends Activity {
         String saved=state==null?getPreferences(MODE_PRIVATE).getString(SESSION,null):state.getString(SESSION);
         browser=BrowserState.decode(saved);page=browser.active().current().route;desired=browser.active().current().scroll;liveHtml=browser.active().current().html;liveUrl=browser.active().current().url;
         updateChrome();status.setText("Starting isolated Blood renderer…");startMetrics();connect();
+        pageCache=PageCache.android(getApplicationContext(),message->{
+            if(!closed&&!privateMode())status.setText(message);
+        });
         store=new SessionStore(this);
         if(getPreferences(MODE_PRIVATE).getBoolean(REMEMBER,false))restoreWeb();
         if(state==null)inspectExternal(getIntent());
@@ -183,7 +187,7 @@ public final class MainActivity extends Activity {
         offerExternal();
     }
     @Override protected void onPostResume(){
-        super.onPostResume();resumed=true;offerExternal();
+        super.onPostResume();resumed=true;showCacheWarning();offerExternal();
     }
     private void offerExternal(){
         if(!resumed||restoring||incoming==null||externalDialog!=null)return;
@@ -259,7 +263,7 @@ public final class MainActivity extends Activity {
                 if(request!=liveRequest||privateMode()||browser!=original||!local.equals(browser.encode())||!typed.contentEquals(address.getText())){
                     status.setText("Use menu to restore saved tabs.");return;
                 }
-                remember=true;browser=recovered;activate();
+                revokeCache(false);remember=true;browser=recovered;activate();
             });
         });
     }
@@ -280,7 +284,7 @@ public final class MainActivity extends Activity {
         if(remember||exists){
             d.setMessage("Forget saved web addresses, history and web bookmarks on this device? Open tabs stay in memory. Local pages are kept.")
              .setPositiveButton("Forget", (x,y)->{
-                remember=false;browser.clearWebBookmarks();refreshSuggestions();
+                cancelFetch();updateChrome();revokeCache(false);remember=false;browser.clearWebBookmarks();refreshSuggestions();
                 SessionStore.IO.execute(()->{
                     try{store.forget();getPreferences(MODE_PRIVATE).edit().remove(REMEMBER).apply();
                         ui.post(()->{if(!closed)status.setText("Saved web session removed.");});}
@@ -293,7 +297,7 @@ public final class MainActivity extends Activity {
         d.show();
     }
     private void togglePrivate(){
-        profileEpoch++;importing=false;pendingSource=null;
+        revokeCache(false);profileEpoch++;importing=false;pendingSource=null;
         if(exporting!=null)exporting.set(true);
         hideKeyboard();cancelFetch();persist();browser.active().discardTransient();
         if(privateMode()){
@@ -304,10 +308,15 @@ public final class MainActivity extends Activity {
             normal=browser;browser=new BrowserState();
         }
         activate();
+        showCacheWarning();
+    }
+    private void showCacheWarning(){
+        if(!privateMode()&&pageCache.needsCleanup())
+            status.setText("Check cache cleanup in the menu. Files may remain.");
     }
     @Override protected void onSaveInstanceState(Bundle b){persist();b.putString(SESSION,(privateMode()?normal:browser).encode());super.onSaveInstanceState(b);}
-    @Override protected void onPause(){resumed=false;tapToken++;closeSearch();if(loadingImage){cancelFetch();updateChrome();}super.onPause();}
-    @Override protected void onStop(){downloads.onStop();discardExternal();stopGestureMetrics();cancelRenderTick();if(liveCancel!=null){cancelFetch();updateChrome();status.setText("Request canceled while app backgrounded.");}persist();super.onStop();}
+    @Override protected void onPause(){resumed=false;closeCacheOptions();tapToken++;closeSearch();if(loadingImage){cancelFetch();updateChrome();}super.onPause();}
+    @Override protected void onStop(){revokeCache(false);downloads.onStop();discardExternal();stopGestureMetrics();cancelRenderTick();if(liveCancel!=null){cancelFetch();updateChrome();status.setText("Request canceled while app backgrounded.");}persist();super.onStop();}
     private android.graphics.drawable.GradientDrawable surface(int color,int line,int radius){
         android.graphics.drawable.GradientDrawable bg=new android.graphics.drawable.GradientDrawable();
         bg.setColor(color);bg.setCornerRadius(dp(radius));bg.setStroke(dp(1),line);return bg;
@@ -347,7 +356,51 @@ public final class MainActivity extends Activity {
         if(installed)d.setNeutralButton("Remove",(x,y)->setFilter(TrackerBlocker.remove(old)));
         d.show();
     }
+    private android.app.AlertDialog cacheDialog;
+    private void closeCacheOptions(){
+        android.app.AlertDialog old=cacheDialog;
+        cacheDialog=null;
+        if(old!=null)old.dismiss();
+    }
+    private void revokeCache(boolean explicit){
+        closeCacheOptions();
+        pageCache.disable(explicit);
+    }
+    private boolean consumeChoice(android.content.DialogInterface choice,int profile,int token){
+        if(choice!=cacheDialog||cacheDialog==null||!cacheDialog.isShowing())return false;
+        cacheDialog=null;
+        return resumed&&!closed&&!privateMode()&&profile==profileEpoch&&token==tapToken&&!pageCache.busy();
+    }
+    private void cacheOptions(){
+        closeCacheOptions();
+        if(closed||!resumed||privateMode())return;
+        if(pageCache.busy()){status.setText("Updating cache. Try again shortly.");return;}
+        final int profile=profileEpoch,token=tapToken;
+        final boolean enabled=pageCache.enabled();
+        android.content.DialogInterface.OnClickListener clear=(d,i)->{
+            if(consumeChoice(d,profile,token)){
+                cancelFetch();updateChrome();revokeCache(true);
+            }
+        };
+        android.app.AlertDialog.Builder options=dialog().setTitle("Encrypted page cache")
+            .setNegativeButton("Cancel",null);
+        if(enabled)options.setMessage("Reuse up to four fresh public pages. Reload always checks the site. Turning off clears these files. Open tabs stay in memory.")
+            .setPositiveButton("Turn off and clear",clear);
+        else options.setMessage((pageCache.needsCleanup()?"Files may remain. Choose Clear files to retry cleanup.\n\n":"")+"Reuse up to four fresh public pages for up to 5 minutes. Stores up to 128 KiB encrypted on this device. The cache index stays in memory. Clears on leaving the app or entering private tabs. No private pages or searches.")
+            .setNeutralButton("Clear files",clear)
+            .setPositiveButton("Enable",(d,i)->{
+                if(consumeChoice(d,profile,token)){
+                    if(liveCancel!=null){status.setText("Finish the request before enabling the cache.");return;}
+                    pageCache.enable();
+                }
+            });
+        android.app.AlertDialog shown=cacheDialog=options.show();
+        shown.setOnDismissListener(d->{if(cacheDialog==d)cacheDialog=null;});
+        if(!enabled)protectChoice(shown.getButton(-3));
+        protectChoice(shown.getButton(-1));
+    }
     private void setFilter(int value){
+        revokeCache(false);
         getPreferences(MODE_PRIVATE).edit().putInt("tracker-filter",value).apply();
         if(liveCancel!=null){cancelFetch();updateChrome();}
         status.setText(value==TrackerBlocker.ENABLED?"Tracker filter enabled.":value==TrackerBlocker.ABSENT?"Tracker filter removed.":"Filter installed and disabled.");
@@ -357,30 +410,46 @@ public final class MainActivity extends Activity {
         loadNetwork(approved,protect);
     }
     private void loadNetwork(RouteGate.Approved approved,boolean protect){
+        loadNetwork(approved,protect,false);
+    }
+    private void loadNetwork(RouteGate.Approved approved,boolean protect,boolean forceReload){
         if(TrackerBlocker.blocks(filterState(),approved.url)){cancelFetch();updateChrome();status.setText("Navigation blocked by tracker filter.");return;}
         cancelFetch();protectRequest=protect;final int gen=liveRequest;final BrowserState.Tab target=browser.active();final SecureHttps.Cancellation cancellation=new SecureHttps.Cancellation();liveCancel=cancellation;
+        final CacheOwner lease=privateMode()?null:pageCache.owner();
         updateChrome();status.setText("Requesting "+approved.origin+" · public HTTPS only…");
         fetchTimeout=()->{if(!closed&&gen==liveRequest){cancelFetch();updateChrome();status.setText("Request timed out; prior page retained.");}};ui.postDelayed(fetchTimeout,15000);
         try{fetchJob=fetcher.submit(()->{
             try{
-                SecureHttps.Page response=SecureHttps.fetch(approved.url.toASCIIString(),cancellation,approved);
-                byte[] bytes=NetworkDocument.html(response.contentType,response.text);String finalUrl=response.url.toASCIIString();
-                boolean imageAllowed=!response.hasCsp&&response.contentType.split(";",2)[0].trim().equalsIgnoreCase("text/html")
-                    &&response.url.getRawQuery()==null&&approved.url.getRawQuery()==null;
-                ui.post(()->commitNetwork(gen,target,finalUrl,bytes,response.noStore,imageAllowed));
+                CachedPage response=CachedPage.load(lease,approved,forceReload,protect,cancellation);
+                ui.post(()->{
+                    if(closed||gen!=liveRequest||browser.active()!=target||liveCancel!=cancellation)return;
+                    if(lease!=null&&lease!=pageCache.owner()||TrackerBlocker.blocks(filterState(),approved.url)){
+                        cancelFetch();updateChrome();return;
+                    }
+                    if(response.fromCache&&(privateMode()||protect||forceReload||lease==null||!lease.session.active())){
+                        cancelFetch();updateChrome();status.setText("Cached page unavailable. Reload.");return;
+                    }
+                    commitNetwork(gen,target,response.url,response.html,response.noStore,
+                        !response.fromCache&&response.imageAllowed,response.fromCache);
+                });
             }catch(Exception e){final String reason=NetworkDocument.failure(e);ui.post(()->{if(!closed&&gen==liveRequest){cancelFetch();updateChrome();status.setText(reason+" Prior page retained.");}});}
+            finally{if(lease!=null)ui.post(()->{if(!closed)pageCache.checkAfterUse(lease);});}
         });}catch(RejectedExecutionException e){cancelFetch();updateChrome();status.setText("Previous resolver busy. Try again later.");}
     }
     private void commitNetwork(int gen,BrowserState.Tab target,String finalUrl,byte[] bytes,boolean noStore){
         commitNetwork(gen,target,finalUrl,bytes,noStore,false);
     }
     private void commitNetwork(int gen,BrowserState.Tab target,String finalUrl,byte[] bytes,boolean noStore,boolean imageAllowed){
+        commitNetwork(gen,target,finalUrl,bytes,noStore,imageAllowed,false);
+    }
+    private void commitNetwork(int gen,BrowserState.Tab target,String finalUrl,byte[] bytes,boolean noStore,boolean imageAllowed,boolean fromCache){
         if(closed||gen!=liveRequest||browser.active()!=target||liveCancel==null)return;
         saveScroll();
         boolean committed=browser.navigateNetwork(finalUrl,bytes,protectRequest||noStore);
         cancelFetch();
         if(!committed){updateChrome();status.setText("Response rejected. Prior page retained.");return;}
-        target.current().imageEligible=imageAllowed&&!privateMode()&&!target.current().noStore;
+        target.current().fromCache=fromCache;
+        target.current().imageEligible=!fromCache&&imageAllowed&&!privateMode()&&!target.current().noStore;
         activate();
         if(remote==null){if(bound){unbindService(connection);bound=false;}connect();}
     }
@@ -828,6 +897,8 @@ public final class MainActivity extends Activity {
             }
             rows.add("Import web bookmarks");actions.add(this::startImport);
             rows.add("Export web bookmarks");actions.add(this::exportMarks);
+            if(pageCache.needsCleanup()){rows.add("Files may remain · retry cache cleanup");actions.add(this::cacheOptions);}
+            rows.add("Encrypted page cache"+(pageCache.enabled()?" · on":""));actions.add(this::cacheOptions);
             rows.add("Tracker filter");actions.add(this::trackingOptions);
             rows.add("Encrypted web tabs"+(remember?" · on":""));actions.add(this::sessionOptions);
             if(!isLocal()&&!entry.noStore){rows.add("Share address");actions.add(()->{
@@ -872,7 +943,7 @@ public final class MainActivity extends Activity {
           .setMessage(bookmarks?"Remove saved links for this mode.":"Closes all tabs in this mode and clears cached pages and recents. Bookmarks stay.")
           .setPositiveButton("Clear",(d,i)->{
               if(bookmarks){browser.clearBookmarks();browser.clearWebBookmarks();refreshSuggestions();persist();}
-              else{cancelFetch();browser.clearTabs();activate();}
+              else{cancelFetch();if(!privateMode())revokeCache(true);browser.clearTabs();activate();}
           }).setNegativeButton("Cancel",null).show();
     }
     private void showRouteList(String name,int[] ids){
@@ -897,7 +968,7 @@ public final class MainActivity extends Activity {
     }
     private void activate(){downloads.clear();page=browser.active().current().route;desired=browser.active().current().scroll;liveHtml=browser.active().current().html;liveUrl=browser.active().current().url;newDocument();}
     private void newDocument(){stopGestureMetrics();epoch++;pageHeight=0;scrollDirection=1;plan=ViewportPlan.choose(viewport.getWidth(),viewport.getHeight(),getResources().getDisplayMetrics().density);clearFrame();updateChrome();persist();status.setText("Blood native · rendering "+title()+"…");requestIfNeeded(true,0);}
-    private void reload(){if(liveCancel!=null){cancelFetch();updateChrome();status.setText("Stopped.");return;}if(page==BrowserState.LIVE){try{loadNetwork(RouteGate.approveUrl(liveUrl));}catch(java.io.IOException e){status.setText("Enter an HTTPS URL and press Go.");}return;}cancelFetch();newDocument();if(remote==null){if(bound){unbindService(connection);bound=false;}connect();}}
+    private void reload(){if(liveCancel!=null){cancelFetch();updateChrome();status.setText("Stopped.");return;}if(page==BrowserState.LIVE){try{loadNetwork(RouteGate.approveUrl(liveUrl),browser.active().current().noStore,true);}catch(java.io.IOException e){status.setText("Enter an HTTPS URL and press Go.");}return;}cancelFetch();newDocument();if(remote==null){if(bound){unbindService(connection);bound=false;}connect();}}
     private void refreshSuggestions(){
         address.dismissDropDown();
         java.util.LinkedHashSet<String> entries=new java.util.LinkedHashSet<>();
@@ -1007,7 +1078,7 @@ public final class MainActivity extends Activity {
     }
     private void showStatus(){
         if(frame==null){status.setText("Blood native · "+title()+" · rendering…");return;}
-        if(liveCancel==null&&exporting==null)status.setText((privateMode()?"Private  ·  ":"")+title()+(isLocal()?"  ·  On device":browser.active().current().noStore?"  ·  Not saved":"  ·  Static HTTPS")+"  ·  Tap for metrics");
+        if(liveCancel==null&&exporting==null)status.setText((privateMode()?"Private  ·  ":"")+title()+(isLocal()?"  ·  On device":browser.active().current().noStore?"  ·  Not saved":browser.active().current().fromCache?"  ·  Cached HTTPS":"  ·  Static HTTPS")+"  ·  Tap for metrics");
     }
     private void startMetrics(){
         try{metricsThread=new HandlerThread("blood-frame-metrics");metricsThread.start();metricsListener=(window,m,droppedReports)->windowTiming.recordWindow(m.getMetric(FrameMetrics.TOTAL_DURATION),Build.VERSION.SDK_INT>=31?m.getMetric(FrameMetrics.DEADLINE):-1,m.getMetric(FrameMetrics.FIRST_DRAW_FRAME)==1,droppedReports);getWindow().addOnFrameMetricsAvailableListener(metricsListener,new Handler(metricsThread.getLooper()));}catch(RuntimeException ex){if(metricsThread!=null)metricsThread.quitSafely();metricsThread=null;metricsListener=null;}
@@ -1049,7 +1120,7 @@ public final class MainActivity extends Activity {
     }
     private void handleBack(){if(liveCancel!=null)reload();else if(inPage.can(-1)||browser.active().canBack())move(-1);else if(privateMode())togglePrivate();else finish();}
     @Override public void onBackPressed(){handleBack();}
-    @Override protected void onDestroy(){closed=true;downloads.clear();closeSearch();discardExternal();pendingSource=null;if(exporting!=null)exporting.set(true);exportIo.shutdownNow();if(unregisterBack!=null)unregisterBack.run();cancelRenderTick();stopMetrics();cancelFetch();fetcher.shutdownNow();decoder.shutdown();ui.removeCallbacks(watchdog);if(bound){unbindService(connection);bound=false;}for(int i=0;i<cacheCount;i++){cache[i].map.recycle();cache[i]=null;}cacheCount=0;frame=null;super.onDestroy();}
+    @Override protected void onDestroy(){closed=true;revokeCache(false);downloads.clear();closeSearch();discardExternal();pendingSource=null;if(exporting!=null)exporting.set(true);exportIo.shutdownNow();if(unregisterBack!=null)unregisterBack.run();cancelRenderTick();stopMetrics();cancelFetch();fetcher.shutdownNow();decoder.shutdown();ui.removeCallbacks(watchdog);if(bound){unbindService(connection);bound=false;}for(int i=0;i<cacheCount;i++){cache[i].map.recycle();cache[i]=null;}cacheCount=0;frame=null;super.onDestroy();}
     private final class Viewport extends View{
         private float last,carry;private boolean singleTouch;private final Paint paint=new Paint(Paint.FILTER_BITMAP_FLAG);private final Rect source=new Rect(),target=new Rect();
         private final OverScroller fling=new OverScroller(MainActivity.this);

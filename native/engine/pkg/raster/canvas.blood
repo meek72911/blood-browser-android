@@ -275,7 +275,9 @@ fn path_box(p: Path) -> Option<base.Rect> {
     .Some(base.Rect { x, y, w: max32(a.x, c.x) - x, h: max32(a.y, c.y) - y })
 }
 
-pub fn Canvas.fill_rect(mut c: Canvas, r: base.Rect, color: base.Color) {
+/// fresh_white is reserved for the initial fill on an opaque white surface.
+/// Keep the usual clip, damage and work accounting even when no writes are needed.
+pub fn Canvas.fill_rect(mut c: Canvas, r: base.Rect, color: base.Color, fresh_white: bool = false) {
     if color.a == 0 { return }
     let px = premul(color)
     if upright(c.m, r) is .Some(b) {
@@ -286,6 +288,7 @@ pub fn Canvas.fill_rect(mut c: Canvas, r: base.Rect, color: base.Color) {
             let y1 = imin(c.clip.y1, to_px((b.y1 + 0.5).floor()))
             if x1 <= x0 || y1 <= y0 { return }
             c.touch(x0, y0, x1, y1)
+            if fresh_white && color == base.WHITE { return }
             let y = y0
             while y < y1 {
                 over_span(mut row_of(mut c.bm, c.ox, c.oy, x0, x1, y), px)
@@ -294,7 +297,7 @@ pub fn Canvas.fill_rect(mut c: Canvas, r: base.Rect, color: base.Color) {
             return
         }
         let ink = Ink { sh: Shader { kind: .Solid, solid: px }, tex: Texture {}, alpha: 255, blend: .SrcOver }
-        c.box_ink(b, ink, no_image())
+        c.box_ink(b, ink, no_image(), fresh_white && color == base.WHITE)
         return
     }
     let p = Path.new()
@@ -360,7 +363,7 @@ fn Canvas.need_line(mut c: Canvas, w: u32) {
 }
 
 /// Paints a device box with coverage at its edges.
-fn Canvas.box_ink(mut c: Canvas, b: Box, ink: Ink, img: Bitmap) {
+fn Canvas.box_ink(mut c: Canvas, b: Box, ink: Ink, img: Bitmap, fresh_white: bool = false) {
     if ink.sh.kind is .Nothing || c.clip.is_empty() { return }
     let b = Box { x0: snap(b.x0), y0: snap(b.y0), x1: snap(b.x1), y1: snap(b.y1) }
     let x0 = imax(c.clip.x0, to_px(b.x0.floor()))
@@ -369,6 +372,7 @@ fn Canvas.box_ink(mut c: Canvas, b: Box, ink: Ink, img: Bitmap) {
     let y1 = imin(c.clip.y1, to_px(b.y1.ceil()))
     if x1 <= x0 || y1 <= y0 || !c.afford((x1 - x0).to_u32(), (y1 - y0).to_u32(), if ink.sh.kind is .Image { 100 } else { 1 }) { return }
     c.touch(x0, y0, x1, y1)
+    if fresh_white { return }
     c.scan.begin(x0, y0, (x1 - x0).to_u32(), (y1 - y0).to_u32())
     c.scan.need_row()
     c.need_line(c.scan.w)

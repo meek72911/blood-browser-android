@@ -174,7 +174,7 @@ pub fn render_jobs(mut cache:Cache,tree:layout.Tree,doc:dom.Document,styles:css.
     } else { o.backdrop }
     if !white || scene.dark_canvas { p.c.fill_rect(grow(page, 1.0), backdrop) }
     if tree.boxes.len() > 0 {
-        paint_canvas(mut p, mut db, v, page)
+        paint_canvas(mut p, mut db, v, page, white && !scene.dark_canvas)
         paint_item(mut p, mut db, v, 0, 0)
     }
     p.cache.pending.clear()

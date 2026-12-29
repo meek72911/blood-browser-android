@@ -5,6 +5,7 @@ import java.nio.*;
 import java.nio.charset.*;
 import java.util.*;
 import java.util.function.LongSupplier;
+import java.util.function.BooleanSupplier;
 import java.time.*;
 import java.time.format.*;
 import java.util.zip.GZIPInputStream;
@@ -47,7 +48,7 @@ public final class SecureHttps {
         public final String contentType, text;
         /** Ephemeral navigation. A false value grants no HTTP cache permission. */
         public final boolean noStore;
-        /** Any enforcing or report-only header on the document redirect chain. */
+        /** Enforcing, report-only or legacy CSP on the chain, or ambiguous HTML policy metadata. */
         public final boolean hasCsp;
         final ResponsePolicy policy;
         private Page(URI u,Response response){
@@ -68,6 +69,7 @@ public final class SecureHttps {
             active=optedIn&&!privateMode&&elapsedNanos!=null;
             elapsed=elapsedNanos;
         }
+        boolean active(){return active;}
         @Override public void close(){active=false;}
     }
 
@@ -75,11 +77,13 @@ public final class SecureHttps {
     static final class ResponsePolicy {
         private static final long SECOND=1_000_000_000L;
         private static final long MAX_AGE=600*SECOND;
-        private static final ResponsePolicy DISABLED=new ResponsePolicy(null,null,null,0,0,0);
+        private static final ResponsePolicy DISABLED=new ResponsePolicy(null,null,null,0,0,0,null,null,0,0);
         private final CacheSession owner;
-        private final String exactUrl,etag;
-        private final long receivedNanos,initialAgeNanos,lifetimeNanos;
-        private ResponsePolicy(CacheSession owner,String url,String etag,long received,long age,long life){
+        private final String exactUrl,etag,media,coding;
+        private final long receivedNanos,initialAgeNanos,lifetimeNanos,dateMillis,budgetNanos;
+        private ResponsePolicy(CacheSession owner,String url,String etag,long received,long age,long life,
+                               String media,String coding,long date,long budget){
+            this.media=media;this.coding=coding;dateMillis=date;budgetNanos=budget;
             this.owner=owner;exactUrl=url;this.etag=etag;
             receivedNanos=received;initialAgeNanos=age;lifetimeNanos=life;
         }
@@ -87,7 +91,7 @@ public final class SecureHttps {
             if(owner==null||owner!=session||!owner.active||candidate==null||
                nowNanos<receivedNanos||!exactUrl.equals(candidate.toString()))return -1;
             long residence=nowNanos-receivedNanos;
-            if(residence<0||residence>=MAX_AGE-initialAgeNanos)return -1;
+            if(residence<0||residence>=budgetNanos)return -1;
             return initialAgeNanos+residence;
         }
         boolean reusableFor(CacheSession session,URI candidate,long nowNanos){
@@ -109,8 +113,9 @@ public final class SecureHttps {
         private final String url;
         private final long requestNanos;
         private int ccBytes,maxAge=-1,age=-1;
-        private boolean blocked,isPublic,mustRevalidate,used;
-        private String date,tag;
+        private boolean blocked,isPublic,mustRevalidate,used,connectionSeen;
+        private String date,tag,media,coding="identity";
+        private ResponsePolicy previous;
 
         private CacheProbe(CacheSession session,String url){
             this.session=session;this.url=url;requestNanos=session.elapsed.getAsLong();
@@ -150,7 +155,26 @@ public final class SecureHttps {
         }
         void header(String name,String value){
             if(blocked)return;
+            // No nominated hop-by-hop metadata or ambiguous intermediary aliases on 200 or 304.
+            if(name.equals("connection")){
+                if(connectionSeen||!"close".equalsIgnoreCase(value))blocked=true;
+                connectionSeen=true;return;
+            }
+            if(name.indexOf('_')>=0||name.startsWith("content-security-policy")||
+               name.startsWith("x-content-security-policy")||name.startsWith("x-webkit-csp")){
+                blocked=true;return;
+            }
+            if(previous!=null){
+                // 304 metadata allowlist. Unrecognized representation or policy fields require a full GET.
+                switch(name){
+                    case "etag":case "date":case "age":case "cache-control":
+                    case "content-type":case "content-encoding":break;
+                    default:blocked=true;return;
+                }
+            }
             switch(name){
+                case "content-type":media=value;break;
+                case "content-encoding":coding=value.toLowerCase(Locale.ROOT);break;
                 case "cache-control":control(value);break;
                 case "date":
                     if(date!=null||value.length()!=29)blocked=true;
@@ -165,7 +189,8 @@ public final class SecureHttps {
                     break;
                 case "vary":case "set-cookie":case "set-cookie2":case "www-authenticate":
                 case "proxy-authenticate":case "authentication-info":case "proxy-authentication-info":
-                case "authorization":case "cookie":case "pragma":case "expires":case "content-range":
+                case "proxy-authorization":case "proxy-connection":case "keep-alive":case "upgrade":case "te":
+                case "trailer":case "authorization":case "cookie":case "pragma":case "expires":case "content-range":
                 case "content-location":case "clear-site-data":case "location":case "content-disposition":
                     blocked=true;break;
                 default:break;
@@ -186,8 +211,17 @@ public final class SecureHttps {
                 long fromAge=Math.max(age,0)*ResponsePolicy.SECOND+delay;
                 long initial=Math.max(apparent,fromAge);
                 if(initial>=ResponsePolicy.MAX_AGE)return ResponsePolicy.DISABLED;
+                long budget=ResponsePolicy.MAX_AGE-initial;
+                if(previous!=null){
+                    long elapsed=received-previous.receivedNanos;
+                    if(elapsed<0||elapsed>=previous.budgetNanos||sentMillis<=previous.dateMillis||
+                       tag==null||!tag.equals(previous.etag)||media==null||!media.equals(previous.media)||
+                       !coding.equals(previous.coding))return ResponsePolicy.DISABLED;
+                    // A new 304 freshness window can never extend the original validator's lifetime.
+                    budget=Math.min(budget,previous.budgetNanos-elapsed);
+                }
                 return new ResponsePolicy(session,url,tag,received,initial,
-                    Math.min(maxAge,300)*ResponsePolicy.SECOND);
+                    Math.min(maxAge,300)*ResponsePolicy.SECOND,media,coding,sentMillis,budget);
             }catch(RuntimeException unavailable){return ResponsePolicy.DISABLED;}
         }
     }
@@ -411,6 +445,55 @@ public final class SecureHttps {
         });
     }
 
+    /** One stale policy, one request, one validation. Never a redirect or response body. */
+    static final class Conditional {
+        private final CacheSession session;
+        private final URI target;
+        private final CacheProbe probe;
+        private final BooleanSupplier current;
+        private boolean requested,read;
+        private ResponsePolicy validated;
+        Conditional(CacheSession session,URI target,ResponsePolicy stale,BooleanSupplier current)throws IOException{
+            this.session=session;this.target=target;this.current=current;
+            probe=CacheProbe.start(session,target,0);
+            if(probe==null||stale==null||current==null)throw bad("conditional unavailable");
+            probe.previous=stale;
+            requireStale();
+        }
+        private String requireStale()throws IOException{
+            if(!current.getAsBoolean())throw bad("conditional expired");
+            String tag=probe.previous.revalidationTag(session,target,session.elapsed.getAsLong());
+            if(tag==null)throw bad("missing stale validator");
+            return tag;
+        }
+        byte[] request()throws IOException{
+            if(requested||read)throw bad("conditional already issued");
+            String tag=requireStale();
+            requested=true;
+            String original=new String(SecureHttps.request(target,false),StandardCharsets.US_ASCII);
+            return (original.substring(0,original.length()-2)+"If-None-Match: "+tag+"\r\n\r\n")
+                .getBytes(StandardCharsets.US_ASCII);
+        }
+        ResponsePolicy receive(InputStream input,LongSupplier wallMillis)throws IOException{
+            if(!requested||read)throw bad("unsolicited 304");
+            read=true;
+            requireStale();
+            Framing f=new Framing(input);
+            Headers headers=new Headers(f,probe);
+            if(headers.code!=304||headers.noStore||headers.hasCsp||probe.blocked||f.in.read()!=-1)
+                throw bad("conditional response rejected");
+            ResponsePolicy next=probe.finish(false,true,wallMillis.getAsLong());
+            requireStale();
+            if(!next.reusableFor(session,target,session.elapsed.getAsLong()))throw bad("stale validation");
+            validated=next;
+            return next;
+        }
+        boolean accepted(ResponsePolicy result){return result!=null&&validated==result;}
+    }
+    static ResponsePolicy validateConditional(Conditional c,Cancellation cancel)throws IOException{
+        return transfer(cancel,context->exchange(context,c.target,cancel,c::request,
+            input->c.receive(input,System::currentTimeMillis)));
+    }
     static byte[] fetchPng(RouteGate.Approved approved,Cancellation cancel)throws IOException{
         URI target=ImageRequest.checked(approved);
         return transfer(cancel,context->exchange(context,target,cancel,true,SecureHttps::parsePng));
@@ -448,7 +531,11 @@ public final class SecureHttps {
     static DownloadTransfer.Receipt download(DownloadTransfer.Attempt a)throws IOException{
         return transfer(a.cancel,context->exchange(context,a.target,a.cancel,a.request(),a::receive));
     }
+    private interface WireRequest { byte[] encode()throws IOException; }
     private static <T> T exchange(SSLContext context,URI target,Cancellation cancel,byte[] bytes,Reader<T> reader)throws IOException{
+        return exchange(context,target,cancel,()->bytes,reader);
+    }
+    private static <T> T exchange(SSLContext context,URI target,Cancellation cancel,WireRequest request,Reader<T> reader)throws IOException{
         cancel.check();
         String host=target.getHost().toLowerCase(Locale.ROOT);
         Socket raw=connect(resolve(host,cancel),cancel);
@@ -460,6 +547,8 @@ public final class SecureHttps {
                 cancel.check();
                 startTls(tls,host);
                 if(!peer.equals(tls.getInetAddress()))throw bad("TLS peer mismatch");
+                cancel.check();
+                byte[] bytes=request.encode(); // conditional ownership rechecked after DNS and TLS
                 cancel.check();
                 tls.getOutputStream().write(bytes);
                 tls.getOutputStream().flush();
@@ -616,9 +705,27 @@ public final class SecureHttps {
         String text;
         try{text=StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(decoded)).toString();}
         catch(CharacterCodingException e){throw bad("invalid UTF-8");}
+        if(!hasCsp&&contentType.regionMatches(true,0,"text/html",0,9))hasCsp=possibleMetaPolicy(text);
         ResponsePolicy policy=probe==null?ResponsePolicy.DISABLED:
-            probe.finish(noStore,cl!=null||te!=null,wallMillis.getAsLong());
+            probe.finish(noStore||hasCsp,cl!=null||te!=null,wallMillis.getAsLong());
         return new Response(null,contentType,text,noStore,hasCsp,policy);
+    }
+    // Conservative refusal only, not proof of a parsed policy. Check after decoding so
+    // compressed bodies and entity-encoded attribute values cannot hide a pragma.
+    private static boolean possibleMetaPolicy(String text){
+        for(int i=0;i<text.length();i++){
+            char c=text.charAt(i);
+            if(c==0)return true;
+            if((c=='h'||c=='H')&&(text.regionMatches(true,i,"http-equiv",0,10)||
+               text.regionMatches(true,i,"http_equiv",0,10)))return true;
+        }
+        return false;
+    }
+    private static boolean policyHeader(String name){
+        String normalized=name.replace('_','-');
+        if(normalized.endsWith("-report-only"))normalized=normalized.substring(0,normalized.length()-12);
+        return normalized.equals("content-security-policy")||normalized.equals("x-content-security-policy")||
+            normalized.equals("x-webkit-csp");
     }
     static final class Headers {
         final int code;
@@ -649,7 +756,7 @@ public final class SecureHttps {
                         throw bad("unsupported download metadata");
                 }
                 if(probe!=null)probe.header(name,value);
-                if(name.equals("content-security-policy")||name.equals("content-security-policy-report-only"))hasCsp=true;
+                if(policyHeader(name))hasCsp=true;
                 if(name.equals("content-range")||name.equals("trailer")||name.equals("content-disposition"))unsafeImage=true;
                 if("cache-control".equals(name)&&!noStore)noStore=requiresNoStore(value);
                 if(Arrays.asList("content-length","transfer-encoding","content-type","content-encoding","location").contains(name)&&fields.put(name,value)!=null)

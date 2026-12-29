@@ -10,11 +10,12 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
 import java.util.function.LongSupplier;
+import java.util.function.BooleanSupplier;
 import javax.crypto.Cipher;
 import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
 
-/** Offline staging only. One owner and one injected sealed store per normal profile lifetime.
+/** One owner and one injected sealed store per normal profile lifetime.
  * The caller must apply route, tracker and lifecycle checks before and after accessing it. */
 final class CacheOwner implements AutoCloseable {
     static final int COUNT=4, BYTES=128*1024;
@@ -23,6 +24,7 @@ final class CacheOwner implements AutoCloseable {
     private final SealedStore store;
     private final Map<String,Entry> index=new LinkedHashMap<>(COUNT,0.75f,true);
     private Ticket pending;
+    private Object validating;
     private long lastTime=-1;
     private int size;
     private boolean closed;
@@ -71,7 +73,7 @@ final class CacheOwner implements AutoCloseable {
         final String id=UUID.randomUUID().toString();
         final int length;
         final URI url;
-        final SecureHttps.ResponsePolicy policy;
+        SecureHttps.ResponsePolicy policy;
         Entry(SecureHttps.Page page,int bytes){
             url=page.url;policy=page.policy;length=bytes+SealedStore.OVERHEAD;
         }
@@ -138,11 +140,66 @@ final class CacheOwner implements AutoCloseable {
         }catch(Exception failed){close();return null;}
     }
 
+    interface ValidationWire {
+        SecureHttps.ResponsePolicy execute(SecureHttps.Conditional request,SecureHttps.Cancellation cancel)throws IOException;
+    }
+    /** No network with this monitor held. stillAllowed must be a fast thread-safe live gate,
+     * including the initiating profile, route, opt-in, generation and anonymous request policy. */
+    boolean refresh(SecureHttps.CacheSession owner,RouteGate.Approved route,boolean sensitive,
+                    BooleanSupplier stillAllowed,SecureHttps.Cancellation cancel){
+        return refresh(owner,route,sensitive,stillAllowed,cancel,SecureHttps::validateConditional);
+    }
+    private synchronized boolean current(Object token,Entry entry,BooleanSupplier allowed){
+        return !closed&&validating==token&&index.get(entry.url.toString())==entry&&allowed.getAsBoolean();
+    }
+    boolean refresh(SecureHttps.CacheSession owner,RouteGate.Approved route,boolean sensitive,
+                    BooleanSupplier stillAllowed,SecureHttps.Cancellation cancel,ValidationWire wire){
+        final Object token=new Object();
+        final Entry entry;
+        final String url;
+        synchronized(this){
+            if(closed||owner!=session||sensitive||stillAllowed==null||cancel==null||wire==null||
+               pending!=null||validating!=null)return false;
+            try{
+                url=key(route);
+                long now=prune();
+                entry=index.get(url);
+                if(entry==null||entry.policy.revalidationTag(session,entry.url,now)==null)return false;
+            }catch(Exception failure){close();return false;}
+            validating=token;
+        }
+        boolean accepted=false;
+        try{
+            cancel.check();
+            SecureHttps.Conditional request=new SecureHttps.Conditional(session,entry.url,entry.policy,
+                ()->current(token,entry,stillAllowed));
+            SecureHttps.ResponsePolicy next=wire.execute(request,cancel);
+            synchronized(this){
+                cancel.check();
+                if(!request.accepted(next)||!current(token,entry,stillAllowed))return false;
+                long now=prune();
+                if(entry.policy.revalidationTag(session,entry.url,now)==null||
+                   !next.reusableFor(session,entry.url,now))return false;
+                entry.policy=next;
+                accepted=true;
+                return true;
+            }
+        }catch(Exception rejected){return false;}
+        finally{
+            synchronized(this){
+                if(validating==token){
+                    validating=null;
+                    if(!accepted&&index.get(url)==entry)try{forget(url);}catch(Exception error){close();}
+                }
+            }
+        }
+    }
+
     /** Begin a full GET after a miss or explicit reload. Evict before replacement, including
      * protected requests, so a rejected/no-store reload cannot resurrect prior bytes. */
     synchronized Ticket begin(SecureHttps.CacheSession owner,RouteGate.Approved route,boolean sensitive){
         if(closed||owner!=session)return null;
-        pending=null;
+        validating=null;pending=null;
         try{
             String url=key(route);
             if(url==null)return null;
@@ -161,7 +218,7 @@ final class CacheOwner implements AutoCloseable {
         Entry e=null;
         try{
             if(page==null)return false;
-            if(sensitive||page.noStore||!ticket.url.equals(page.url.toString())){
+            if(sensitive||page.noStore||page.hasCsp||!ticket.url.equals(page.url.toString())){
                 forget(page.url.toString());
                 return false;
             }
@@ -184,7 +241,7 @@ final class CacheOwner implements AutoCloseable {
     }
     @Override public synchronized void close(){
         if(closed)return;
-        closed=true;session.close();pending=null;
+        closed=true;session.close();pending=null;validating=null;
         store.key=null;
         for(Entry e:index.values())try{store.backend.remove(e.id);}catch(Exception ignored){}
         index.clear();size=0;

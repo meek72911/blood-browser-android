@@ -30,6 +30,7 @@ public class NavigationTest {
         return SecureHttps.parse(new ByteArrayInputStream(out.toByteArray())).text;
     }
     static void wpt()throws Exception {
+        int before=checks;
         // Adapted from url/resources/urltestdata.json. See WPT-LICENSE.md and docs/NETWORK.md.
         String[] invalid={
             "https://\ufffd",
@@ -60,7 +61,7 @@ public class NavigationTest {
         String base="https://example.org/foo/bar";
         for(String q:new String[]{"?","?a=b&c=d","??a=b&c=d"})
             expect(RouteGate.fromUserLink(base,q).url.toASCIIString().equals(base+q));
-        System.out.println("PASS "+checks+" adapted WPT URL cases (included in total)");
+        System.out.println("PASS "+(checks-before)+" adapted WPT URL cases (included in total)");
     }
     public static void main(String[] args)throws Exception{
         String top="https://example.org/read";
