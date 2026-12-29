@@ -17,6 +17,7 @@ priv struct Page {
     resource_blocked:bool
     update_blocked:bool
     button_blocked:bool
+    explicit_search:bool
     frame_seq:u64 = 0
     frame_y:u32 = 0
     updates:u32 = 0
@@ -68,6 +69,7 @@ priv fn prepare(input:[u8],w:f32,h:f32) -> Prepared {
     let resource_blocked=parser.ambiguous_images()
     let update_blocked=parser.ambiguous_updates()
     let button_blocked=parser.ambiguous_buttons()
+    let explicit_search=parser.explicit_review_form()
     let db=fonts.FontDb.new()
     let styles=page_styles(mut doc,w,h)
     let images=paint.Images.new()
@@ -75,7 +77,7 @@ priv fn prepare(input:[u8],w:f32,h:f32) -> Prepared {
     attach_inline(doc,mut images,mut sizes)
     let tree=layout.run(doc,styles,mut db,sizes,layout.Options {viewport:base.Size {w,h},max_boxes:2048})
     if tree.cut || !tree.page.h.is_finite() || tree.page.h<0.0 || tree.page.h>16384.0 {return .LayoutInvalid}
-    .Ready(Page {doc:move doc,styles:move styles,tree:move tree,db:move db,images:move images,cache:paint.Cache.new(),resource_blocked,update_blocked,button_blocked})
+    .Ready(Page {doc:move doc,styles:move styles,tree:move tree,db:move db,images:move images,cache:paint.Cache.new(),resource_blocked,update_blocked,button_blocked,explicit_search})
 }
 priv fn draw(mut p:Page,w:u32,h:u32,q:u32,y:u32,retained:bool) -> raster.Bitmap {
     p.tree.repin(base.Point {x:0.0,y:y.to_f32()})

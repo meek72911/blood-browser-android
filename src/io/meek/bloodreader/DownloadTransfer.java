@@ -18,6 +18,9 @@ final class DownloadTransfer {
     static final int MAX_BYTES=32*1024*1024, MAX_ATTEMPTS=8;
     interface Progress {void update(long written,long total);}
     interface Exchange {Receipt execute(Attempt a)throws IOException;}
+    static final class DigestMismatch extends IOException {
+        private static final long serialVersionUID=1L;
+    }
     static final class Receipt {
         final long size;
         final String sha256;
@@ -173,7 +176,7 @@ final class DownloadTransfer {
             cancel.check();
             if(framing.in.read()!=-1)throw failed();
             byte[] hash=network.digest();
-            if(expected!=null&&!MessageDigest.isEqual(expected,hash))throw failed();
+            if(expected!=null&&!MessageDigest.isEqual(expected,hash))throw new DigestMismatch();
             stage.force(true);
             if(!MessageDigest.isEqual(hash,readback(total,buf,null)))throw failed();
             verified=new Receipt(total,hash);

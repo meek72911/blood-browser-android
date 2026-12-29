@@ -17,7 +17,9 @@ final class DownloadWorker implements AutoCloseable {
         final State state;
         final long bytes,total;
         final String sha256;
-        private Snapshot(State state,long bytes,long total,String sha256){
+        final boolean digestMismatch;
+        private Snapshot(State state,long bytes,long total,String sha256,boolean mismatch){
+            digestMismatch=state==State.FAILED&&mismatch;
             this.state=state;this.bytes=bytes;this.total=total;this.sha256=sha256;
         }
     }
@@ -31,7 +33,7 @@ final class DownloadWorker implements AutoCloseable {
     private final DownloadTransfer.Exchange transport;
     private Runnable changed;
     private State state=State.NEW;
-    private boolean closed,ownsSlot,outputTouched;
+    private boolean closed,ownsSlot,outputTouched,digestMismatch;
     private SecureHttps.Cancellation active;
     private long count,total,nextUpdate;
     private DownloadTransfer.Receipt receipt;
@@ -44,7 +46,7 @@ final class DownloadWorker implements AutoCloseable {
         this.noBackup=noBackup;this.changed=changed;this.transport=transport;
     }
     synchronized Snapshot snapshot(){
-        return new Snapshot(state,count,total,receipt==null?null:receipt.sha256);
+        return new Snapshot(state,count,total,receipt==null?null:receipt.sha256,digestMismatch);
     }
     private void signal(){
         if(!closed&&changed!=null)try{changed.run();}catch(RuntimeException ignored){}
@@ -87,14 +89,17 @@ final class DownloadWorker implements AutoCloseable {
         state=State.RUNNING;
         IO.execute(()->{
             DownloadTransfer.Receipt result=null;
+            boolean mismatch=false;
             try{
                 token.check();
                 if(setup!=null)setup.run();
                 result=transfer.run(token,this::progress,transport);
-            }catch(Exception ignored){}
+            }catch(DownloadTransfer.DigestMismatch rejected){mismatch=true;}
+            catch(Exception ignored){}
             synchronized(this){
                 if(state==State.CANCELLING||closed)return; // cleanup already queued
                 active=null;
+                if(mismatch){digestMismatch=true;finish(State.FAILED);return;}
                 if(result!=null){
                     receipt=result;state=State.READY;signal();
                 }else if(transfer!=null&&transfer.canResume()){

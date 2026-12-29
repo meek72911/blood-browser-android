@@ -37,6 +37,9 @@ final class DownloadPanel {
     private ProgressBar progress;
     private TextView status;
     private Button primary,secondary;
+    private byte[] expected;
+    private EditText checksum;
+    private boolean checking;
 
     private final DownloadTransfer.Exchange exchange;
     DownloadPanel(Activity a){this(a,SecureHttps::download);}
@@ -119,10 +122,71 @@ final class DownloadPanel {
         present(chooser);
         protect(chooser.getListView());
     }
+    // Empty or malformed input must never silently switch to an unchecked transfer.
+    static byte[] parseDigest(CharSequence text){
+        if(text==null||text.length()!=64)return null;
+        byte[] result=new byte[32];
+        for(int i=0;i<64;i++){
+            char c=text.charAt(i);
+            int digit=c<128?Character.digit(c,16):-1;
+            if(digit<0)return null;
+            result[i/2]=(byte)((result[i/2]<<4)|digit);
+        }
+        return result;
+    }
+    private void forgetDigest(){
+        if(checksum!=null){checksum.getText().clear();checksum=null;}
+        if(expected!=null){java.util.Arrays.fill(expected,(byte)0);expected=null;}
+    }
+    private void editDigest(){
+        forgetDigest();
+        EditText input=checksum=new EditText(activity);
+        input.setHint("64 hexadecimal characters");
+        input.setContentDescription("Expected SHA-256");
+        input.setTypeface(android.graphics.Typeface.MONOSPACE);
+        input.setTextDirection(View.TEXT_DIRECTION_LTR);
+        input.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE|
+            android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        input.setMaxLines(4);
+        // One extra character ensures a long paste can never be truncated to a valid digest.
+        input.setFilters(new android.text.InputFilter[]{(source,start,end,dest,first,last)->{
+            int remaining=65-(dest.length()-(last-first));
+            if(end-start<=remaining)return null;
+            return remaining<=0?"":source.subSequence(start,start+remaining-1).toString()+"…";
+        }});
+        input.setImeOptions(android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+        input.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
+        if(Build.VERSION.SDK_INT>=29)input.setImportantForContentCapture(View.IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS);
+        protect(input);
+        AlertDialog editor=new AlertDialog.Builder(activity).setTitle("Expected SHA-256")
+            .setMessage("Use a checksum from a trusted source. A mismatch stops the download before you choose a file.")
+            .setView(input).setNegativeButton("Cancel",(d,i)->{if(d==dialog)clear();})
+            .setPositiveButton("Review",null).create();
+        present(editor);
+        editor.getButton(-1).setOnClickListener(v->{
+            if(dialog!=editor||!editor.isShowing()||input!=checksum)return;
+            if(!allowed(target)){exit("The page or download policy changed.");return;}
+            byte[] digest=parseDigest(input.getText());
+            if(digest==null){input.setError("Enter exactly 64 digits using 0–9 and A–F.");return;}
+            expected=digest;checksum=null;input.getText().clear();confirm();
+        });
+    }
+    private String expectedText(){
+        if(expected==null)return "";
+        StringBuilder b=new StringBuilder("\n\nExpected SHA-256\n");
+        for(byte value:expected)b.append(Character.forDigit((value>>>4)&15,16)).append(Character.forDigit(value&15,16));
+        return b.toString();
+    }
     private void confirm(){
         AlertDialog approve=new AlertDialog.Builder(activity).setTitle("Download up to 32 MiB?")
             .setMessage(target.url.toASCIIString()+"\n\nThis sends a request to the site. Check the full address. "+
-                "No cookies or redirects. Keep this screen open. You can choose a .bin file after verification.")
+                "No cookies or redirects. Keep this screen open. You can choose a .bin file after the transfer."+
+                expectedText())
+            .setNeutralButton(expected==null?"SHA-256":"Edit hash",(owner,i)->{
+                if(owner!=dialog||!dialog.isShowing())return;
+                if(!allowed(target)){exit("The page or download policy changed.");return;}
+                editDigest();
+            })
             .setNegativeButton("Cancel",(owner,i)->{if(owner==dialog)clear();})
             .setPositiveButton("Download",(owner,i)->{
                 if(owner!=dialog||!dialog.isShowing())return;
@@ -136,7 +200,10 @@ final class DownloadPanel {
         worker=new DownloadWorker(activity.getNoBackupFilesDir(),()->ui.post(()->{
             if(generation==version&&worker!=null)refresh();
         }),exchange);
-        if(!worker.start(top,target,false,false,null)){exit("Another transfer is busy or this link is unsupported.");return;}
+        checking=expected!=null;
+        boolean started=worker.start(top,target,false,false,expected);
+        forgetDigest();
+        if(!started){exit("Another transfer is busy or this link is unsupported.");return;}
         LinearLayout body=new LinearLayout(activity);
         body.setOrientation(LinearLayout.VERTICAL);
         int dp=(int)(activity.getResources().getDisplayMetrics().density*20);
@@ -176,7 +243,7 @@ final class DownloadPanel {
                 title="Download paused";detail=size+"\nResume checks the server’s file version.";
                 action="Resume";command=()->worker.resume();break;
             case READY:
-                title="Ready to save";detail=size+"\nChoose a trusted location and enter a name ending in .bin. "+
+                title="Ready to save";detail=size+(checking?"\nExpected SHA-256 matched.":"\nNo expected checksum supplied.")+"\nChoose a trusted location and enter a name ending in .bin. "+
                     "A matching checksum does not guarantee a safe file.";
                 action="Save as…";command=this::choose;break;
             case PICKING:title="Choose a destination";detail="Enter a name ending in .bin.";break;
@@ -187,7 +254,15 @@ final class DownloadPanel {
             case SAVED_VERIFIED:title="Saved and verified";detail=size+"\nSHA-256\n"+s.sha256;done=true;break;
             case SAVED_UNVERIFIED:title="Saved without verification";detail="The provider did not grant readback access.";done=true;break;
             case OUTPUT_INCOMPLETE:title="Save not verified";detail="The selected file may be empty, incomplete or incorrect.";done=true;break;
-            default:title="Download failed";detail="The request failed or the response was unsupported. Check the link and try again.";done=true;
+            default:
+                if(s.digestMismatch){
+                    title="SHA-256 mismatch";detail="File discarded. Verify the checksum with a trusted source before retrying.";
+                    action="Try again";done=true;
+                    command=()->{generation++;worker.close();worker=null;checking=false;editDigest();};
+                }else{
+                    title="Download failed";detail="The request failed or the response was unsupported. Check the link and try again.";done=true;
+                }
+                break;
         }
         dialog.setTitle(title);status.setText(detail);
         progress.setVisibility(done?View.GONE:View.VISIBLE);
@@ -271,6 +346,7 @@ final class DownloadPanel {
         if(worker!=null){worker.close();worker=null;}
         AlertDialog old=dialog;dialog=null;
         if(old!=null)old.dismiss();
+        forgetDigest();checking=false;
         top=null;target=null;current=null;blocked=null;
         status=null;progress=null;primary=null;secondary=null;
         // A previously launched picker keeps its generation until that result is consumed.

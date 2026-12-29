@@ -22,6 +22,7 @@ extern service SealedTransport {
 // op14 REVIEW_IMAGE uses field 4 (1..4 and PNG bytes, or 0 for cancel), field 6 (ticket).
 // op15 IMAGE_CHOICES uses op13 framing, opt-in on every review for multiple fixed boxes.
 // One successful delivery per new ticket. Legacy op9 and op13 retain single-image behavior.
+// op16 SUBMIT_HIT uses the same exact coordinate and frame binding as op12 and op8 response framing.
 // One owner thread enters this export once; no global state or cross-thread mutation.
 // Each PAINT lends the checked bitmap pixels to reply only until it returns.
 // Control replies use their own bounded bytes. The host enforces deadlines.
@@ -48,13 +49,13 @@ pub fn session_loop(ctx:std.ffi.Ptr<u8>) -> i32 needs {SealedTransport} {
         }
         last_seq=seq
         // Reject truncating u64->u32 casts and ambiguous trailing fields.
-        if header[4]>1080 || header[5]>1920 || (op!=12 && op!=14 && header[6]>16) || header[7]>16384 || len>65536 {
+        if header[4]>1080 || header[5]>1920 || (op!=12 && op!=14 && op!=16 && header[6]>16) || header[7]>16384 || len>65536 {
             if SealedTransport.reply(ctx,gen,seq,-1,[],[])!=0 {return -22}
             continue
         }
         let w=header[4].to_u32()
         let h=header[5].to_u32()
-        let q=if op==12 || op==14 {0u32} else {header[6].to_u32()}
+        let q=if op==12 || op==14 || op==16 {0u32} else {header[6].to_u32()}
         let y=header[7].to_u32()
         // Keep this owner inside the loop so the frame is dropped before next().
         let output:Vec<u8> = []
@@ -125,12 +126,18 @@ pub fn session_loop(ctx:std.ffi.Ptr<u8>) -> i32 needs {SealedTransport} {
         } else if op==14 {
             if header[6]==0 || h!=0 || y!=0 {rc=-1}
             else {rc=s.review_image(gen,header[6],w,html[0..len])}
+        } else if op==16 {
+            if len!=0 || header[6]==0 {rc=-1}
+            else {
+                output=Vec.filled(2048,0u8)
+                rc=s.submit_hit(gen,w,h,y,header[6],mut output,mut meta)
+            }
         } else if op==5 {
             if len!=0 || w!=0 || h!=0 || q!=0 || y!=0 {return -21}
             if SealedTransport.reply(ctx,gen,seq,0,[],[])!=0 {return -22}
             return 0
         } else {rc=-1}
-        if (op==2 || op==6 || op==7 || op==8 || op==9 || op==12 || op==13 || op==15) && rc>0 {
+        if (op==2 || op==6 || op==7 || op==8 || op==9 || op==12 || op==13 || op==15 || op==16) && rc>0 {
             if rc.to_u64()>output.len() || rc>12000000 {return -23}
             if SealedTransport.reply(ctx,gen,seq,rc,meta,output[0..rc.to_u64()])!=0 {return -22}
         } else {

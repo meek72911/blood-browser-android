@@ -9,6 +9,7 @@ import java.util.concurrent.*;
 /** One isolated process, one Blood session, one accepted viewport at a time. */
 public final class RenderService extends Service {
     static final int RENDER=1, FRAME=2, DISCARD=3, HIT=4, HIT_RESULT=5, SEARCH_FORM=6, IMAGE_REF=7, IMAGE_SET=8, TEXT_UPDATE=9, BUTTON=10, IMAGE_CANCEL=11;
+    static final String TRY_SUBMIT="try-submit",SUBMIT_RESULT="submit-result";
     static final String RETAINED="retained-seq";
     static final String SLOT="image-slot",TICKET="image-ticket",SIZES="image-sizes";
     static final String PAINT_SEQ="paint-seq",BUTTON_ID="button-id";
@@ -28,6 +29,8 @@ public final class RenderService extends Service {
         final int gen,doc,page,w,h,q,y,pw,ph;
         final boolean open,hit,form,image,imageSet,textUpdate,button,cancelImage;
         final int slot;
+        final boolean trySubmit;
+        boolean submitHit;
         long ticket;
         int[] lengths;
         long paintSeq,retainedSeq;
@@ -39,6 +42,7 @@ public final class RenderService extends Service {
         ScheduledFuture<?> deadline;
         Request(Messenger target,Bundle b) {this(target,b,RENDER);}
         Request(Messenger target,Bundle b,int command) {
+            trySubmit=command==HIT&&b.getBoolean(TRY_SUBMIT,false);
             slot=b.getInt(SLOT,0);ticket=b.getLong(TICKET,0);cancelImage=command==IMAGE_CANCEL;
             button=command==BUTTON;paintSeq=b.getLong(PAINT_SEQ,0);
             textUpdate=command==TEXT_UPDATE;
@@ -71,11 +75,11 @@ public final class RenderService extends Service {
         }
         void hitReply(byte[] href){
             Bundle b=new Bundle();b.putInt(GEN,gen);
-            if(href!=null)b.putByteArray(button?BUTTON_ID:HREF,href);
-            if(button)b.putLong(PAINT_SEQ,paintSeq);
+            if(href!=null)b.putByteArray(button?BUTTON_ID:submitHit?SUBMIT_RESULT:HREF,href);
+            if(button||submitHit)b.putLong(PAINT_SEQ,paintSeq);
             if(image&&href!=null){b.putIntArray(SIZES,lengths);b.putLong(TICKET,ticket);}
             if(anchorY>=0)b.putInt(ANCHOR_Y,anchorY);
-            if(form){b.putInt(ACTION_BYTES,actionBytes);b.putInt(NAME_BYTES,nameBytes);}
+            if(form||submitHit){b.putInt(ACTION_BYTES,actionBytes);b.putInt(NAME_BYTES,nameBytes);}
             Message m=Message.obtain(null,HIT_RESULT);m.setData(b);
             try{to.send(m);}catch(RemoteException ignored){}
         }
@@ -167,6 +171,11 @@ public final class RenderService extends Service {
                     stale.reply("Stale document.",null,null,0);continue;
                 }
             }
+            if(current.submitHit){
+                fields[0]=1;fields[1]=16;fields[2]=generation;fields[3]=++sequence;
+                fields[4]=current.tapX;fields[5]=current.tapY;fields[6]=current.paintSeq;fields[7]=current.y;
+                return EMPTY;
+            }
             if((current.imageSet||current.textUpdate)&&current.html!=null){
                 installing=true;
                 byte[] data=current.html;current.html=null;
@@ -226,6 +235,12 @@ public final class RenderService extends Service {
                 return;
             }
             if(current.hit){
+                // One fallback on a plain link miss, within the same owner request and deadline.
+                if(rc==0&&hrefBuffer==null&&meta==null&&current.trySubmit&&!current.submitHit&&
+                        fragment==null&&localHref==null){
+                    current.submitHit=true;
+                    return;
+                }
                 if(rc<=0&&hrefBuffer==null){finishHit(null);return;}
                 if(rc<=0||rc>2048||hrefBuffer==null||rc!=hrefBuffer.capacity()||meta==null||meta.length!=4||
                         (!current.image&&(meta[2]|meta[3])!=0))throw new IllegalStateException("Unsafe lookup reply");
@@ -241,7 +256,7 @@ public final class RenderService extends Service {
                     byte[] payload=new byte[rc];hrefBuffer.get(payload);finishHit(payload);
                     return;
                 }
-                if(current.form){
+                if(current.form||current.submitHit){
                     if(meta[0]<0||meta[0]>=rc||meta[1]!=rc-meta[0])throw new IllegalStateException("Invalid form reply");
                     current.actionBytes=meta[0];current.nameBytes=meta[1];
                     byte[] payload=new byte[rc];hrefBuffer.get(payload);finishHit(payload);

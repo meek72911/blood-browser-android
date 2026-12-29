@@ -11,12 +11,17 @@ priv fn button_id_ok(id:str) -> bool {
     true
 }
 
-priv fn button_owner(p:Page,at:base.NodeId) -> bool {
+priv fn button_owner(p:Page,at:base.NodeId,submit:bool) -> bool {
     let d:view dom.Document=p.doc
     let button:view dom.Node=d.at(at)
-    if !(button.ns is .Html) || !std.text.eq_ignore_ascii_case(form_attr(d,at,"type"),"button") ||
-        !button_id_ok(form_attr(d,at,"id")) || d.has_duplicate_id(button.id) ||
-        d.by_id(d.root,button.id)!=at || button.kids!=1 || button.first.is_none() ||
+    if submit {
+        if !std.text.eq_ignore_ascii_case(form_attr(d,at,"type"),"submit") {return false}
+    } else if !std.text.eq_ignore_ascii_case(form_attr(d,at,"type"),"button") {return false}
+    if !submit || d.has_attr(at,base.atom.ID) {
+        if !button_id_ok(form_attr(d,at,"id")) || d.has_duplicate_id(button.id) ||
+            d.by_id(d.root,button.id)!=at {return false}
+    }
+    if !(button.ns is .Html) || button.kids!=1 || button.first.is_none() ||
         !(d.at(button.first).kind is .Text) || !shown_control(p,at) {return false}
     for attr in button.attrs {
         if !(attr.ns is .None) || (attr.name!=base.atom.ID && attr.name!=base.atom.TYPE &&
@@ -26,7 +31,8 @@ priv fn button_owner(p:Page,at:base.NodeId) -> bool {
     while ancestor.is_some() && ancestor!=d.root {
         let node:view dom.Node=d.at(ancestor)
         if !(node.ns is .Html) || (node.name!=base.atom.DIV && node.name!=base.atom.MAIN &&
-           node.name!=base.atom.SECTION && node.name!=base.atom.BODY && node.name!=base.atom.HTML) {return false}
+           node.name!=base.atom.SECTION && node.name!=base.atom.BODY && node.name!=base.atom.HTML &&
+           !(submit && node.name==base.atom.FORM)) {return false}
         if ancestor.ix>=p.tree.of_node.len() || p.tree.of_node[ancestor.ix]>=p.tree.boxes.len() {return false}
         let st:view css.ComputedStyle=p.styles.pool[p.styles.of_node[ancestor.ix]]
         if !eligible(st,p.styles.texts[st.text]) {return false}
@@ -37,7 +43,7 @@ priv fn button_owner(p:Page,at:base.NodeId) -> bool {
 
 // Exclude unsupported painting contexts. Require a single principal box and
 // reject intersections with unrelated boxes or line fragments anywhere on it.
-priv fn button_at(p:Page,x:f32,y:f32,scroll:f32,mut out:[u8]) -> i32 {
+priv fn button_at(p:Page,x:f32,y:f32,scroll:f32,mut out:[u8],submit:base.NodeId=base.NO_NODE) -> i32 {
     let t:view layout.Tree=p.tree
     if p.button_blocked || t.cut || !t.pins.is_empty() || p.styles.motion!=0 ||
         t.boxes.len()>512 || t.lines.len()>2048 || t.frags.len()>4096 {return 0}
@@ -57,7 +63,8 @@ priv fn button_at(p:Page,x:f32,y:f32,scroll:f32,mut out:[u8]) -> i32 {
         let r=t.page_rect(i.to_u32())
         if !r.contains(x,y) {continue}
         if hit!=layout.NONE || !(b.kind is .Block) || b.node.ix>=t.of_node.len() ||
-           t.of_node[b.node.ix]!=i.to_u32() || !button_owner(p,b.node) {return 0}
+           t.of_node[b.node.ix]!=i.to_u32() || (submit.is_some() && b.node!=submit) ||
+           !button_owner(p,b.node,submit.is_some()) {return 0}
         if !eligible(st,p.styles.texts[st.text]) || r.x<0.0 || r.y<scroll || r.right()>t.viewport.w ||
            r.bottom()>scroll+t.viewport.h || r.w<8.0 || r.h<8.0 {return 0}
         // Only accept a solid background so label visibility can be checked.
@@ -110,6 +117,7 @@ priv fn button_at(p:Page,x:f32,y:f32,scroll:f32,mut out:[u8]) -> i32 {
         }
     }
     if !label {return 0}
+    if submit.is_some() {return 1}
     let id=form_attr(p.doc,owner,"id")
     for j in 0..id.len() {out[j]=id.byte(j)}
     id.len().to_i32()

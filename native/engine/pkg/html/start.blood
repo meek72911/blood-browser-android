@@ -3,6 +3,20 @@ namespace html
 
 priv fn on_tag(mut p: Parser, mut doc: dom.Document) {
     before_token(mut p, mut doc)
+    // Preserve ambiguity that HTML recovery may otherwise hide, e.g. an ignored
+    // nested form start. This observation never changes tree construction.
+    if p.tag_name==base.atom.FORM {
+        if !p.is_end && !p.self_closing && p.review_form_stage==0 {p.review_form_stage=1}
+        else if p.is_end && p.review_form_stage==4 {p.review_form_stage=5}
+        else {p.review_form_stage=6}
+    } else if p.tag_name==base.atom.INPUT {
+        if !p.is_end && p.review_form_stage==1 {p.review_form_stage=2}
+        else {p.review_form_stage=6}
+    } else if p.tag_name==base.atom.BUTTON {
+        if !p.is_end && !p.self_closing && p.review_form_stage==2 {p.review_form_stage=3}
+        else if p.is_end && p.review_form_stage==3 {p.review_form_stage=4}
+        else {p.review_form_stage=6}
+    }
     if !p.is_end { p.last_start = p.tag_name }
     if p.open.len() > 0 {
         let a = adjusted(p)

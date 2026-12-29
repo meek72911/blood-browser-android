@@ -55,6 +55,8 @@ pub struct Parser {
     priv seen: Vec<u32> = []
     priv duplicate_image_attr: bool = false
     priv duplicate_button_attr: bool = false
+    // Narrow, optional review of one explicit form/input/button token sequence.
+    priv review_form_stage: u32 = 0
     priv duplicate_update_attr: bool = false
     priv tag_serial: u32 = 0
     // The current tag.
@@ -107,6 +109,7 @@ pub fn Parser.is_open(p: Parser, n: base.NodeId) -> bool {
     for e in p.open { if e.node == n { return true } }
     false
 }
+pub fn Parser.explicit_review_form(p: Parser) -> bool { p.review_form_stage==5 && !p.duplicate_button_attr }
 pub fn Parser.ambiguous_buttons(p: Parser) -> bool { p.duplicate_button_attr }
 pub fn Parser.ambiguous_updates(p: Parser) -> bool { p.duplicate_update_attr }
 

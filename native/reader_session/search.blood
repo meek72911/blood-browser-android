@@ -61,7 +61,7 @@ priv fn basic_action(value:str) -> bool {
     true
 }
 
-priv fn search_info(p:Page,mut out:[u8],mut meta:[u32]) -> i32 {
+priv fn search_info(p:Page,mut out:[u8],mut meta:[u32],tap:bool=false,x:u32=0,y:u32=0) -> i32 {
     let d:view dom.Document=p.doc
     if !d.parser_forms.is_empty() {return 0}
     let form=base.NO_NODE
@@ -107,6 +107,13 @@ priv fn search_info(p:Page,mut out:[u8],mut meta:[u32]) -> i32 {
     for i in 0..name.len() {
         if name.byte(i)<=32 || name.byte(i)==127 {return 0}
     }
+    if tap {
+        if !p.explicit_search || button.is_none() || kind.is_empty() || p.updates!=0 {return 0}
+        if name!="q" && name!="query" && name!="s" && name!="search" && name!="term" &&
+            name!="keyword" && name!="keywords" {return 0}
+        let scroll=p.frame_y.to_f32()
+        if button_at(p,x.to_f32()+0.5,y.to_f32()+0.5+scroll,scroll,mut out,button)!=1 {return 0}
+    }
     for i in 0..action.len() {out[i]=action.byte(i)}
     for i in 0..name.len() {out[action.len()+i]=name.byte(i)}
     meta[0]=action.len().to_u32()
@@ -120,5 +127,18 @@ pub fn Session.search(s:Session,generation:u64,mut out:[u8],mut meta:[u32]) -> i
     if generation==0 || generation!=s.active {return -2}
     if out.len()<2048 || meta.len()<4 {return -1}
     if s.page is .Some(p) {return search_info(p,mut out,mut meta)}
+    -2
+}
+
+// Eligibility query only. The browser must independently verify source, origin,
+// privacy and consent before exposing a typed review. Never return field values.
+pub fn Session.submit_hit(s:Session,generation:u64,x:u32,y:u32,scroll:u32,frame:u64,mut out:[u8],mut meta:[u32]) -> i32 {
+    if generation==0 || generation!=s.active {return -2}
+    if frame==0 || out.len()<2048 || meta.len()<4 || x>=s.width || y>=s.height ||
+        scroll>s.page_h-s.height {return -1}
+    if s.page is .Some(p) {
+        if !p.explicit_search || p.frame_seq!=frame || p.frame_y!=scroll {return 0}
+        return search_info(p,mut out,mut meta,true,x,y)
+    }
     -2
 }

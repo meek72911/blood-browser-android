@@ -676,6 +676,24 @@ public final class MainActivity extends Activity {
     private java.util.function.Consumer<String> buttonListener;
     private boolean requestedButton;
     private long requestedPaint;
+    private SubmitReview pendingSubmit;
+    private final class SubmitReview {
+        final BrowserState.Entry entry=browser.active().current();
+        final byte[] source=liveHtml;
+        final String url=liveUrl;
+        final Messenger owner=remote;
+        final long paint=frame.sequence;
+        final int scroll=visibleY;
+        boolean current(){
+            // Reuse the fresh-document policy bit. Do not grant the shortcut on
+            // cache, CSP, no-store, private or superseded documents.
+            return imagePage()&&!entry.fromCache&&browser.active().current()==entry&&
+                liveHtml==source&&liveUrl.equals(url)&&remote==owner&&
+                frame!=null&&frame.sequence==paint&&frame.epoch==epoch&&paint>0&&
+                visibleY==scroll&&desired==scroll&&frame.start==scroll&&
+                !waiting&&!decodeOutstanding&&liveCancel==null;
+        }
+    }
     private boolean armButton(int version,Messenger owner,byte[] source,java.util.function.Consumer<String> listener){
         if(pageCache.reserved()||replacementFrame>=0||listener==null||buttonListener!=null||version!=epoch||owner==null||owner!=remote||owner!=lastRenderer||
            privateMode()||isLocal()||!resumed||closed||isFinishing()||liveCancel!=null||waiting||decodeOutstanding||
@@ -708,6 +726,11 @@ public final class MainActivity extends Activity {
         requestedForm=form;requestedImage=image;
         requestedButton=!form&&!image&&buttonListener!=null;
         requestedPaint=frame.sequence;
+        pendingSubmit=null;
+        if(!form&&!image&&!requestedButton&&imagePage()){
+            SubmitReview candidate=new SubmitReview();
+            if(candidate.current())pendingSubmit=candidate;
+        }
         hitToken=tapToken;hitNavigation=liveRequest;hitRequest=++serial;
         pending=hitRequest;pendingEpoch=epoch;pendingStart=visibleY;waiting=true;
         Bundle b=new Bundle();
@@ -715,6 +738,7 @@ public final class MainActivity extends Activity {
         b.putInt(RenderService.W,p.cssW);b.putInt(RenderService.H,p.cssH);b.putInt(RenderService.SCALE,p.scaleQ);
         b.putInt(RenderService.Y,visibleY);b.putInt(RenderService.TAP_X,cx);b.putInt(RenderService.TAP_Y,cy);
         b.putLong(RenderService.PAINT_SEQ,requestedPaint);
+        if(pendingSubmit!=null)b.putBoolean(RenderService.TRY_SUBMIT,true);
         Message m=Message.obtain(null,requestedButton?RenderService.BUTTON:image?RenderService.IMAGE_REF:form?RenderService.SEARCH_FORM:RenderService.HIT);m.setData(b);m.replyTo=receiver;
         try{remote.send(m);ui.removeCallbacks(watchdog);ui.postDelayed(watchdog,15000);}
         catch(RemoteException ex){waiting=false;remote=null;if(replacementFrame>=0)clearFrame();status.setText("Renderer disconnected. Reload.");}
@@ -726,11 +750,22 @@ public final class MainActivity extends Activity {
             if(data.getInt(RenderService.GEN,-1)!=hitRequest)return;
             waiting=false;ui.removeCallbacks(watchdog);
             final int version=pendingEpoch,token=hitToken,navigation=hitNavigation;
+            final SubmitReview submit=pendingSubmit;
+            pendingSubmit=null;
             if(linkCurrent(version,token,navigation)&&pendingStart==visibleY&&desired==visibleY&&liveHtml!=null){
                 final byte[] raw=data.getByteArray(RenderService.HREF),html=liveHtml;
                 final String base=liveUrl;
                 final int anchor=data.getInt(RenderService.ANCHOR_Y,-1);
-                if(requestedButton){
+                if(data.containsKey(RenderService.SUBMIT_RESULT)){
+                    if(submit!=null&&submit.current()&&raw==null&&anchor<0&&
+                            data.getLong(RenderService.PAINT_SEQ,-1)==submit.paint){
+                        try{
+                            SearchForm form=SearchForm.inspect(base,data.getByteArray(RenderService.SUBMIT_RESULT),
+                                data.getInt(RenderService.ACTION_BYTES,-1),data.getInt(RenderService.NAME_BYTES,-1));
+                            showSearchForm(form,version,token,navigation,submit);
+                        }catch(java.io.IOException denied){status.setText("Unsupported search destination.");}
+                    }
+                }else if(requestedButton){
                     byte[] id=data.getByteArray(RenderService.BUTTON_ID);
                     java.util.function.Consumer<String> listener=buttonListener;
                     buttonListener=null;
@@ -911,7 +946,10 @@ public final class MainActivity extends Activity {
         return resumed&&incoming==null&&externalDialog==null&&linkCurrent(version,token,navigation);
     }
     private void showSearchForm(SearchForm form,int version,int token,int navigation){
-        if(!formCurrent(version,token,navigation))return;
+        showSearchForm(form,version,token,navigation,null);
+    }
+    private void showSearchForm(SearchForm form,int version,int token,int navigation,SubmitReview submit){
+        if(!formCurrent(version,token,navigation)||(submit!=null&&!submit.current()))return;
         EditText query=new EditText(this);
         query.setHint("Search terms");query.setSingleLine(true);query.setSaveEnabled(false);
         query.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
@@ -928,7 +966,7 @@ public final class MainActivity extends Activity {
         protectChoice(editor.getButton(-1));
         editor.getButton(-1).setOnClickListener(v->{
             if(searchDialog!=editor||!editor.isShowing())return;
-            if(!formCurrent(version,token,navigation)){editor.dismiss();return;}
+            if(!formCurrent(version,token,navigation)||(submit!=null&&!submit.current())){editor.dismiss();return;}
             final RouteGate.Approved target;
             try{target=form.submit(query.getText().toString());}
             catch(java.io.IOException invalid){query.setError("Enter shorter, nonempty search terms.");return;}
@@ -938,7 +976,7 @@ public final class MainActivity extends Activity {
                 .setPositiveButton("Search",(d,i)->{
                     if(searchDialog!=d||!searchDialog.isShowing())return;
                     closeSearch();
-                    if(formCurrent(version,token,navigation)){tapToken++;loadNetwork(target,true);}
+                    if(formCurrent(version,token,navigation)&&(submit==null||submit.current())){tapToken++;loadNetwork(target,true);}
                 }).setNegativeButton("Cancel",null).create();
             confirm.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
             searchDialog=confirm;
@@ -1300,7 +1338,7 @@ public final class MainActivity extends Activity {
     private void cancelRenderTick(){if(renderPosted&&viewport!=null){viewport.removeCallbacks(renderTick);renderPosted=false;}}
     private void scheduleLatest(){if(renderPosted){coalesced++;return;}renderPosted=true;viewport.postOnAnimation(renderTick);}
     private void clearFrame(){
-        revisionComplete();lastImageGrant=0;
+        revisionComplete();lastImageGrant=0;pendingSubmit=null;
         endSite();dismissValidation();
         if(runningValidation!=null||loadingImage){cancelFetch();updateChrome();}
         buttonListener=null;
